@@ -5,9 +5,12 @@ import os
 import sys
 import platform
 import time
+import traceback
 import warnings
+from collections import Counter
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 # Suppress noisy warnings before importing libraries
@@ -58,6 +61,79 @@ warnings.filterwarnings("ignore", category=UnconsumedParameterWarning)
 LOGGER_NAME = "koopa"
 
 
+# Exit code of koopa-luigi when a model does not load in this environment.
+# cpu.sh and gpu.sh try the second environment only for this code.
+EXIT_MODEL_NOT_LOADED = 3
+
+
+class ModelLoadError(RuntimeError):
+    """A detection model does not load in the current environment."""
+
+
+def is_version_mismatch(message: str) -> bool:
+    """Check if an error message is typical for a model of another Keras version."""
+    keywords = ("trainable", "SpatialDropout2D", "Functional", "keras")
+    return any(keyword in message for keyword in keywords)
+
+
+def is_model_load_error(error: BaseException) -> bool:
+    """Check if another environment may help: a model or its library did not load.
+
+    Messages differ between Keras versions and deepblink hides them, so the
+    place where the error comes from decides.
+    """
+    if isinstance(error, (ModelLoadError, ImportError)):
+        return True
+    return any(
+        frame.name == "load_model" for frame in traceback.extract_tb(error.__traceback__)
+    )
+
+
+def mark_skipped(detection_path: str) -> None:
+    """Note that a detection file (still to be written) stands for a skipped channel.
+
+    Marked before the file exists, so an aborted run leaves no unmarked empty result.
+    """
+    os.makedirs(os.path.dirname(detection_path), exist_ok=True)
+    with open(f"{detection_path}.skipped", "w"):
+        pass
+
+
+def _skipped_detections(output_path: str) -> list[tuple[str, str]]:
+    """Channel and FileID of all detections skipped with --skip-incompatible."""
+    root = Path(output_path)
+    found = []
+    for marker in sorted(root.glob("detection_raw_c*/**/*.parq.skipped")):
+        folder = marker.relative_to(root).parts[0]
+        file_id = str(marker.relative_to(root / folder))[: -len(".parq.skipped")]
+        found.append((folder[len("detection_raw_c"):], file_id))
+    return found
+
+
+def skipped_channels(output_path: str) -> dict[str, int]:
+    """Number of files per channel that were skipped with --skip-incompatible."""
+    return dict(Counter(channel for channel, _ in _skipped_detections(output_path)))
+
+
+def forget_skipped_channels(output_path: str) -> None:
+    """Delete skipped detections and all that was made from them, so that they run again."""
+    root = Path(output_path)
+    skipped = _skipped_detections(output_path)
+    # The markers go last: after an abort the next run finishes the job
+    if skipped:
+        for name in ("summary.csv", "summary_cells.csv", ".gpu_complete"):
+            (root / name).unlink(missing_ok=True)
+    for channel, file_id in skipped:
+        folders = [f"detection_raw_c{channel}", f"detection_final_c{channel}"]
+        folders += [
+            folder.name for folder in root.glob("colocalization_*")
+            if channel in folder.name[len("colocalization_"):].split("-")
+        ]
+        for folder in folders:
+            (root / folder / f"{file_id}.parq").unlink(missing_ok=True)
+        (root / folders[0] / f"{file_id}.parq.skipped").unlink()
+
+
 class FileStatusTracker:
     """Track file processing status across the pipeline using file-based persistence.
 
@@ -80,12 +156,25 @@ class FileStatusTracker:
             cls._instance._pre_existing_files = set()
         return cls._instance
 
-    def set_output_path(self, output_path: str):
-        """Set the output path for the status file."""
+    def set_output_path(self, output_path: str, gpu: bool = False):
+        """Set the output path for the status file and start it for a new run.
+
+        A finished summary is not built again, so files that are missing in it stay
+        failed until a run processes them. The GPU stage builds no summary: it
+        only passes these failures on ("earlier") to the CPU stage.
+        """
         import json
         self._status_file = os.path.join(output_path, ".file_status.json")
-        # Initialize or clear the status file
-        self._write_status({"files": {}, "errors": {}})
+        old = self._read_status()
+        errors = old.get("errors", {})
+        failed = old.get("earlier", {}) | {
+            name: errors.get(name)
+            for name, status in old["files"].items() if status == "failed"
+        }
+        if gpu:
+            self._write_status({"files": {}, "errors": {}, "earlier": failed})
+        else:
+            self._write_status({"files": dict.fromkeys(failed, "failed"), "errors": failed})
 
     def _read_status(self) -> dict:
         """Read status from file."""
@@ -108,6 +197,7 @@ class FileStatusTracker:
             with open(self._status_file, "w") as f:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
                 json.dump(data, f, indent=2)
+                f.flush()
                 fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         except IOError:
             pass
@@ -123,7 +213,9 @@ class FileStatusTracker:
         except (RuntimeError, KeyError):
             return None
 
-    def _update_status(self, file_id: str, status: str, error: str = None):
+    def _update_status(
+        self, file_id: str, status: str, error: str = None, model_error: str = None
+    ):
         """Update status for a single file (thread-safe with file locking)."""
         import json
         import fcntl
@@ -138,12 +230,16 @@ class FileStatusTracker:
                     data = json.load(f)
                 except json.JSONDecodeError:
                     data = {"files": {}, "errors": {}}
-                data["files"][file_id] = status
+                if model_error:
+                    data.setdefault("model_errors", []).append(model_error)
+                else:
+                    data["files"][file_id] = status
                 if error:
                     data["errors"][file_id] = error
                 f.seek(0)
                 f.truncate()
                 json.dump(data, f, indent=2)
+                f.flush()  # before others may read
                 fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         except (IOError, FileNotFoundError):
             pass
@@ -172,6 +268,14 @@ class FileStatusTracker:
     def mark_failed(self, file_id: str, error: str = None):
         """Mark file as failed with optional error message."""
         self._update_status(file_id, "failed", error)
+
+    def mark_model_error(self, error: str):
+        """Note that a model does not load in this environment."""
+        self._update_status("", "", None, model_error=error)
+
+    def has_model_error(self) -> bool:
+        """Check if this run failed on a model that another environment may load."""
+        return bool(self._read_status().get("model_errors"))
 
     def get_status(self, file_id: str) -> str:
         """Get status of a file."""
@@ -544,7 +648,17 @@ def get_configuration() -> dict[str, Any]:
     return config
 
 
-class LuigiFileTask(luigi.Task):
+class ModelErrorReport(luigi.Task):
+    """Base of all tasks: reports models that do not load to the main process."""
+
+    def on_failure(self, exception):
+        """Tell the main process when a model of another environment caused the failure."""
+        if is_model_load_error(exception):
+            file_tracker.mark_model_error(str(exception))
+        return super().on_failure(exception)
+
+
+class LuigiFileTask(ModelErrorReport):
     FileID = luigi.Parameter()
     gpu = luigi.BoolParameter(default=False, significant=False)
     skip_incompatible = luigi.BoolParameter(default=False, significant=False)
@@ -672,7 +786,7 @@ def format_environment_info(info: dict[str, Any] | None = None) -> str:
     return "\n".join(lines)
 
 
-class LuigiTask(luigi.Task):
+class LuigiTask(ModelErrorReport):
     skip_incompatible = luigi.BoolParameter(default=False, significant=False)
 
     def __init__(self, *args, **kwargs):

@@ -31,7 +31,7 @@ import koopa.io
 import koopa.track
 import luigi
 
-from .util import LuigiFileTask, log_timing
+from .util import LuigiFileTask, ModelLoadError, is_version_mismatch, log_timing, mark_skipped
 from .preprocess import Preprocess
 
 
@@ -76,11 +76,7 @@ class Detect(LuigiFileTask):
         except (TypeError, KeyError, Exception) as e:
             error_msg = str(e)
 
-            # Determine if it's a compatibility issue
-            is_compatibility_issue = any(
-                kw in error_msg
-                for kw in ["trainable", "SpatialDropout2D", "Functional", "keras"]
-            )
+            is_compatibility_issue = is_version_mismatch(error_msg)
 
             if self.skip_incompatible:
                 self.logger.warning(
@@ -89,6 +85,7 @@ class Detect(LuigiFileTask):
                 )
                 df = pd.DataFrame(columns=["x", "y", "z", "probability"])
                 df.insert(loc=0, column="FileID", value=self.FileID)
+                mark_skipped(self.output().path)
                 koopa.io.save_parquet(self.output().path, df)
                 return
 
@@ -115,7 +112,7 @@ class Detect(LuigiFileTask):
                 )
                 self.logger.error("  3. Retrain the model with your current TF version")
             self.logger.error("=" * 60)
-            raise
+            raise ModelLoadError(f"{model_name}: {error_msg}") from e
 
         # Run detection
         with log_timing(self.logger, "spot detection", self.FileID):
@@ -146,7 +143,11 @@ class Track(LuigiFileTask):
         self.index_channel = self.config["detect_channels"][self.index_list]
 
     def requires(self):
-        return Detect(FileID=self.FileID, index_list=self.index_list)
+        return Detect(
+            FileID=self.FileID,
+            index_list=self.index_list,
+            skip_incompatible=self.skip_incompatible,
+        )
 
     def output(self):
         fname_out = os.path.join(

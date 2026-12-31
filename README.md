@@ -32,6 +32,10 @@ This creates:
 ```bash
 koopa-luigi --config koopa.cfg --skip-incompatible --workers 4
 ```
+The run names each skipped channel at the end. Its spots are missing in the summary,
+they are not zero. The next run in the same output folder detects these channels again.
+Results that an older version made with this option have no such mark: delete the empty
+files in `detection_raw_c*` or use a new output folder.
 
 ### 3. Check Environment
 
@@ -73,6 +77,9 @@ sbatch -d afterok:$gpu_id cpu.sh
 sh cpu.sh
 ```
 
+`cpu.sh` and `gpu.sh` start with the legacy environment. They try the modern environment
+only when a model does not load (exit code 3). Any other failure stops the job.
+
 ## Troubleshooting
 
 **Missing final summaries:**
@@ -81,6 +88,7 @@ The CPU pipeline succeeds only when Luigi completes successfully and both
 run the CPU stage afterward to generate the CSVs. Completed outputs can be
 reused when resuming a run. An incomplete build exits non-zero and prints
 Luigi's execution summary. Check `koopa.log` for Luigi warnings and tracebacks.
+A file that failed stays listed as failed in later runs until it is processed.
 
 **Old configurations with `cellpose_resample`:**
 When the installed koopa version has removed this option, the pipeline warns

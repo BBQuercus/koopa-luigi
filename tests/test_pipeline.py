@@ -1,0 +1,259 @@
+"""Whole runs on two small images with known spots (stand-in models, see pipeline_run.py)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import tifffile
+
+from src.util import forget_skipped_channels, is_model_load_error, mark_skipped
+
+ROOT = Path(__file__).parent.parent
+RUNNER = Path(__file__).parent / "pipeline_run.py"
+
+
+class Experiment:
+    """Input folder, config and results of one koopa-luigi analysis."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.output = path / "out"
+        (path / "in").mkdir()
+        self.output.mkdir()
+
+    def image(self, name: str, spots: tuple[int, int]) -> None:
+        """Two channels, five planes, one cell; so many spots per channel, seen in all planes."""
+        image = np.full((2, 5, 256, 256), 100, dtype=np.uint16)
+        image[:, :, 60:200, 60:200] = 5_000
+        for channel, count in enumerate(spots):
+            for n in range(count):
+                image[channel, :, 80 + 20 * n, 100] = 65_000
+        tifffile.imwrite(self.path / "in" / f"{name}.tif", image)
+
+    def config(self, models: tuple[str, str], **options: object) -> None:
+        """Write koopa.cfg; models are the contents of the two model files."""
+        for channel, content in enumerate(models):
+            (self.path / f"model{channel}.h5").write_text(content)
+        options = {
+            "input_path": self.path / "in",
+            "output_path": self.output,
+            "file_ext": "tif",
+            "detect_channels": "[0, 1]",
+            "detect_models": [str(self.path / f"model{c}.h5") for c in (0, 1)],
+            "selection": "nuclei",
+            "min_size_nuclei": 100,
+            "min_size_cyto": 100,
+            "gap_frames": 0,
+            **options,
+        }
+        lines = []
+        for line in (ROOT / "koopa.cfg").read_text().splitlines():
+            key = line.split(" = ")[0]
+            lines.append(f"{key} = {options[key]}" if key in options else line)
+        (self.path / "koopa.cfg").write_text("\n".join(lines))
+
+    def run(self, *args: str, environment: str = "legacy") -> subprocess.CompletedProcess:
+        """Start koopa-luigi like a person does, in a new process."""
+        return subprocess.run(
+            [sys.executable, RUNNER, "--config", self.path / "koopa.cfg", "--workers", "1", *args],
+            cwd=ROOT,
+            env={**os.environ, "PYTHONPATH": str(ROOT), "KOOPA_TEST_ENV": environment},
+            capture_output=True,
+            text=True,
+        )
+
+    def script(self, name: str) -> subprocess.CompletedProcess:
+        """Run cpu.sh or gpu.sh with both environments replaced by the stand-in runner."""
+        folder = self.path / "scripts"
+        folder.mkdir(exist_ok=True)
+        shutil.copy(ROOT / name, folder)
+        for env in ("legacy", "modern"):
+            script = folder / f"run_{env}.sh"
+            script.write_text(
+                f"#!/bin/bash\necho {env} >> {folder}/started\n"
+                f"KOOPA_TEST_ENV={env} exec {sys.executable} {RUNNER} \"$@\"\n"
+            )
+            script.chmod(0o755)
+        return subprocess.run(
+            ["bash", folder / name, self.path / "koopa.cfg"],
+            cwd=ROOT,
+            env={**os.environ, "PYTHONPATH": str(ROOT)},
+            capture_output=True,
+            text=True,
+        )
+
+    @property
+    def started(self) -> list[str]:
+        return (self.path / "scripts" / "started").read_text().split()
+
+    def spots(self) -> dict[tuple[str, int], int]:
+        """Rows of summary.csv per file and channel."""
+        summary = pd.read_csv(self.output / "summary.csv")
+        return summary.groupby(["FileID", "channel"]).size().to_dict()
+
+
+@pytest.fixture
+def experiment(tmp_path) -> Experiment:
+    return Experiment(tmp_path)
+
+
+def test_file_without_spots_stays_failed(experiment):
+    """cpu.sh, and a second start by hand, must not turn the failure into a success."""
+    experiment.image("empty", spots=(0, 0))
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"))
+
+    result = experiment.script("cpu.sh")
+    assert experiment.started == ["legacy"]
+    assert result.returncode == 1
+
+    again = experiment.run()
+    assert again.returncode == 1
+    assert "FAILED FILES" in again.stdout
+    assert "files processed successfully" not in again.stdout
+    assert experiment.spots() == {("good", 0): 3, ("good", 1): 2}
+
+
+def test_failed_file_can_succeed_later(experiment):
+    """The remembered failure goes away when the file is analysed again."""
+    experiment.image("a", spots=(0, 0))
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 1
+    experiment.image("a", spots=(1, 1))
+    shutil.rmtree(experiment.output)
+    experiment.output.mkdir()
+    assert experiment.run().returncode == 0
+
+    experiment.image("b", spots=(0, 0))
+    (experiment.output / "summary.csv").unlink()
+    assert experiment.run().returncode == 1
+    experiment.image("b", spots=(2, 2))
+    for path in experiment.output.rglob("b.*"):
+        path.unlink()
+    (experiment.output / "summary.csv").unlink()
+    assert experiment.run().returncode == 0
+    assert experiment.spots()["b", 0] == 2
+
+
+@pytest.mark.parametrize("script", ["cpu.sh", "gpu.sh"])
+def test_second_environment_starts_for_a_model_that_does_not_load(experiment, script):
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("modern", "modern"))
+    result = experiment.script(script)
+    assert experiment.started == ["legacy", "modern"]
+    assert result.returncode == 0, result.stdout
+
+
+def test_second_environment_starts_if_the_first_is_not_installed(tmp_path):
+    for name in ("cpu.sh", "run_legacy.sh"):
+        shutil.copy(ROOT / name, tmp_path)
+    modern = tmp_path / "run_modern.sh"
+    modern.write_text("#!/bin/bash\nexit 0\n")
+    modern.chmod(0o755)
+    assert subprocess.run(["bash", tmp_path / "cpu.sh"], capture_output=True).returncode == 0
+
+
+def test_alignment_model_starts_the_second_environment(experiment):
+    """The alignment loads a model as well, and its error may not mention Keras."""
+    experiment.image("good", spots=(3, 2))
+    beads = experiment.path / "beads"
+    beads.mkdir()
+    for channel in (0, 1):
+        tifffile.imwrite(beads / f"beads_{channel}.tif", np.zeros((64, 64), dtype=np.uint16))
+    model = experiment.path / "alignment.h5"
+    model.write_text("modern, reworded")
+    experiment.config(
+        models=("any", "any"), alignment_enabled=True, alignment_path=beads, alignment_model=model
+    )
+    experiment.script("cpu.sh")
+    assert experiment.started == ["legacy", "modern"]
+
+
+def test_error_text_about_keras_is_no_model_error():
+    """A folder called keras must not start the second environment for a broken image."""
+
+    def load_model():
+        raise ValueError("Model could not be imported.")
+
+    try:
+        load_model()
+    except ValueError as error:
+        assert is_model_load_error(error)
+    assert not is_model_load_error(ValueError("Could not merge channels: /keras/Functional_01.nd"))
+
+
+def test_gpu_stage_ignores_failures_that_only_the_cpu_stage_can_repair(experiment):
+    """`sbatch -d afterok` waits for exit code 0 of the GPU stage; the CPU stage still fails."""
+    experiment.image("empty", spots=(0, 0))
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"))
+    assert [
+        experiment.run(*args).returncode for args in (["--gpu"], [], ["--gpu"], [])
+    ] == [0, 1, 0, 1]
+
+
+def test_only_skipped_detections_are_deleted(tmp_path):
+    """Channel 1 of image a was skipped; image b and channels 0 and 10 keep their results."""
+    kept = [
+        "detection_raw_c1/b", "detection_raw_c10/a", "detection_final_c10/a",
+        "colocalization_0-10/a", "colocalization_0-1/b", "detection_raw_c0/a",
+    ]
+    deleted = ["detection_raw_c1/a", "detection_final_c1/a", "colocalization_0-1/a"]
+    for name in kept + deleted:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / f"{name}.parq").touch()
+    (tmp_path / "summary.csv").touch()
+    mark_skipped(str(tmp_path / "detection_raw_c1" / "a.parq"))
+    forget_skipped_channels(str(tmp_path))
+    left = {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if path.is_file()}
+    assert left == {f"{name}.parq" for name in kept}
+
+
+def test_first_run_with_nuclei_and_cyto_finishes(experiment):
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"), selection="both", remove_border=False)
+    result = experiment.run()
+    assert result.returncode == 0, result.stdout
+    assert experiment.spots() == {("good", 0): 3, ("good", 1): 2}
+
+
+MODES = {"projection": {}, "3d": {"do_3d": True}, "timeseries": {"do_timeseries": True}}
+COLOC = {"coloc_enabled": True, "coloc_channels": "[(0, 1)]"}
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_skipped_channel_is_named_and_detected_later(experiment, mode):
+    """--skip-incompatible gives no spots for that channel now, and all of them later."""
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "modern"), **MODES[mode])
+
+    first = experiment.run("--skip-incompatible")
+    assert first.returncode == 0, first.stdout
+    assert "Channel 1 was SKIPPED" in first.stdout
+
+    second = experiment.run(environment="modern")
+    assert second.returncode == 0, second.stdout
+    assert "SKIPPED" not in second.stdout
+    planes = 5 if mode == "timeseries" else 1
+    assert experiment.spots() == {("good", 0): 3 * planes, ("good", 1): 2 * planes}
+
+
+@pytest.mark.parametrize("mode", ["projection", "3d"])
+def test_colocalization_never_uses_a_skipped_channel(experiment, mode):
+    """Without its partner channel there is no result, instead of "nothing colocalizes"."""
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "modern"), **MODES[mode], **COLOC)
+    assert experiment.run("--skip-incompatible").returncode == 1
+    assert not (experiment.output / "summary.csv").exists()
+
+    second = experiment.run(environment="modern")
+    assert second.returncode == 0, second.stdout
+    summary = pd.read_csv(experiment.output / "summary.csv")
+    assert (summary["coloc_particle_0-1"] > 0).sum() == 4  # two pairs

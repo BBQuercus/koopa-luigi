@@ -146,7 +146,7 @@ class SegmentCellsBoth(LuigiFileTask):
         self.logger.info(
             f"[{self.FileID}] Dual segmentation: {segmap_nuclei.max()} nuclei, {segmap_cyto.max()} cyto objects"
         )
-        del image, image_nuclei, image_cyto, segmap_nuclei, segmap_cyto
+        del image_nuclei, image_cyto, segmap_nuclei, segmap_cyto
         _cleanup_memory()
 
 

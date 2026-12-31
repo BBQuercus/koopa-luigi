@@ -99,7 +99,7 @@ def main() -> None:
 
     # Initialize file tracker with output path for cross-process persistence
     file_tracker.reset()
-    file_tracker.set_output_path(config["output_path"])
+    file_tracker.set_output_path(config["output_path"], gpu=args.gpu)
 
     # Suppress Keras/TensorFlow progress bars
     _suppress_keras_progress()
@@ -126,6 +126,7 @@ def main() -> None:
     logger.info("")
 
     # Store skip_incompatible in config for tasks to access
+    util.forget_skipped_channels(config["output_path"])
     luigi_config = luigi.configuration.get_config()
     luigi_config.set("core", "skip_incompatible", str(args.skip_incompatible))
     # Keep our logging handlers: Luigi warnings and tracebacks go to koopa.log.
@@ -179,6 +180,11 @@ def main() -> None:
 
     for line in file_tracker.format_summary(pipeline_complete=pipeline_ok):
         logger.info(line)
+    for channel, count in util.skipped_channels(config["output_path"]).items():
+        logger.warning(
+            f"  Channel {channel} was SKIPPED in {count} file(s): its model does not load "
+            "in this environment. Its spots are missing in the summary, not zero."
+        )
     _log_output_summary(logger, config)
 
     if not pipeline_ok:
@@ -211,7 +217,9 @@ def main() -> None:
             for p in missing_outputs:
                 logger.error(f"  {p}")
         logger.error(result.summary_text)
-        raise SystemExit(1)
+        raise SystemExit(
+            util.EXIT_MODEL_NOT_LOADED if file_tracker.has_model_error() else 1
+        )
     else:
         for line in BANNER_SUCCESS.strip().split("\n"):
             logger.info(line)

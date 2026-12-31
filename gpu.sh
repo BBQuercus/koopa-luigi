@@ -31,11 +31,20 @@ echo "Attempting with LEGACY environment (TF 2.13)..."
 if "$SCRIPT_DIR/run_legacy.sh" --config "$CONFIG" --gpu $EXTRA_ARGS; then
     echo "Pipeline completed successfully with legacy environment."
     exit 0
+else
+    STATUS=$?
 fi
 
-# Legacy failed - try modern environment
+# 3 = a model does not load here (or the environment is not installed). Any other
+# failure is about the data, and a second run would only hide it.
+if [ "$STATUS" -ne 3 ]; then
+    echo ""
+    echo "ERROR: Pipeline failed, see the messages above."
+    exit "$STATUS"
+fi
+
 echo ""
-echo "Legacy environment failed. Trying MODERN environment (TF 2.17+)..."
+echo "A model does not load in the legacy environment. Trying MODERN environment (TF 2.17+)..."
 
 if "$SCRIPT_DIR/run_modern.sh" --config "$CONFIG" --gpu $EXTRA_ARGS; then
     echo "Pipeline completed successfully with modern environment."
