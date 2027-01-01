@@ -154,7 +154,10 @@ def main() -> None:
         _handle_pipeline_error(logger, e, config)
         raise SystemExit(1)
     finally:
-        util.add_downloaded_weights(config)
+        try:
+            util.add_downloaded_weights(config)
+        except Exception as e:  # must not hide the error of the run itself
+            logger.warning(f"Could not complete {util.RESULTS_RECORD}: {e}")
 
     build_ok = result.status in (
         LuigiStatusCode.SUCCESS,

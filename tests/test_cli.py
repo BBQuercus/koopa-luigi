@@ -170,6 +170,21 @@ def test_build_exception_records_traceback(pipeline, caplog):
     assert any(record.exc_info for record in caplog.records)
 
 
+def test_record_that_cannot_be_completed_hides_no_error(pipeline, caplog, monkeypatch):
+    monkeypatch.setattr(
+        cli.util, "add_downloaded_weights", Mock(side_effect=PermissionError("read-only folder"))
+    )
+    pipeline.write_outputs()
+    cli.main()
+    assert "read-only folder" in caplog.text
+
+    pipeline.build.side_effect = RuntimeError("scheduler unavailable")
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    assert "scheduler unavailable" in caplog.text
+
+
 @pytest.mark.parametrize("file_status", ["failed", "processing", "pending", "none"])
 def test_incomplete_files_fail_even_with_successful_build_and_outputs(
     pipeline, caplog, file_status,

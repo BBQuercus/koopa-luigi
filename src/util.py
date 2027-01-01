@@ -663,7 +663,10 @@ def _cellpose_weights(config: dict[str, Any]) -> dict[str, str]:
 
 
 def add_downloaded_weights(config: dict[str, Any]) -> None:
-    """Complete the record after a run: Cellpose downloads missing weights while it runs."""
+    """Complete the record with the weights that Cellpose downloaded while it ran.
+
+    Runs after every run, also a failed one: its finished segmentations are used again.
+    """
     record = Path(config["output_path"]) / RESULTS_RECORD
     run = json.loads(record.read_text())
     run["cellpose"] = _cellpose_weights(config) | run["cellpose"]
