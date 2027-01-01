@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import glob
+import hashlib
+import json
 import logging
 import os
 import sys
 import platform
 import time
+import traceback
 import warnings
+from collections import Counter
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 # Suppress noisy warnings before importing libraries
@@ -58,6 +64,106 @@ warnings.filterwarnings("ignore", category=UnconsumedParameterWarning)
 LOGGER_NAME = "koopa"
 
 
+# Exit code of koopa-luigi when a model does not load in this environment.
+# cpu.sh and gpu.sh try the second environment only for this code.
+EXIT_MODEL_NOT_LOADED = 3
+
+
+# A missing or broken one of these may work in the other environment.
+MODEL_LIBRARIES = {"cellpose", "deepblink", "keras", "segmentation_models", "tensorflow", "torch"}
+
+
+class ModelLoadError(RuntimeError):
+    """A detection model does not load in the current environment."""
+
+
+def is_version_mismatch(message: str) -> bool:
+    """Check if an error message is typical for a model of another Keras version."""
+    keywords = ("trainable", "SpatialDropout2D", "Functional", "keras")
+    return any(keyword in message for keyword in keywords)
+
+
+def is_model_load_error(error: BaseException) -> bool:
+    """Check if another environment may help: a model or its library did not load.
+
+    Messages differ between Keras versions and deepblink hides them, so the
+    place where the error comes from decides.
+    """
+    if isinstance(error, ModelLoadError):
+        return True
+    frames = [frame for frame, _ in traceback.walk_tb(error.__traceback__)]
+    if isinstance(error, ImportError):
+        modules = [error.name or "", *(frame.f_globals.get("__name__", "") for frame in frames)]
+        return not MODEL_LIBRARIES.isdisjoint(module.split(".")[0] for module in modules)
+    return any(frame.f_code.co_name == "load_model" for frame in frames)
+
+
+def mark_skipped(detection_path: str) -> None:
+    """Note that a detection file (still to be written) stands for a skipped channel.
+
+    Marked before the file exists, so an aborted run leaves no unmarked empty result.
+    """
+    os.makedirs(os.path.dirname(detection_path), exist_ok=True)
+    with open(f"{detection_path}.skipped", "w"):
+        pass
+
+
+def is_skipped(output_path: str, channel: int, file_id: str) -> bool:
+    """Check if the detection of this channel was skipped with --skip-incompatible."""
+    return os.path.exists(
+        os.path.join(output_path, f"detection_raw_c{channel}", f"{file_id}.parq.skipped")
+    )
+
+
+def _skipped_detections(output_path: str) -> list[tuple[str, str]]:
+    """Channel and FileID of all detections skipped with --skip-incompatible."""
+    root = Path(output_path)
+    found = []
+    for marker in sorted(root.glob("detection_raw_c*/**/*.parq.skipped")):
+        folder = marker.relative_to(root).parts[0]
+        file_id = str(marker.relative_to(root / folder))[: -len(".parq.skipped")]
+        found.append((folder[len("detection_raw_c"):], file_id))
+    return found
+
+
+def skipped_channels(output_path: str) -> dict[str, int]:
+    """Number of files per channel that were skipped with --skip-incompatible."""
+    return dict(Counter(channel for channel, _ in _skipped_detections(output_path)))
+
+
+def missing_colocalizations(
+    output_path: str, pairs: list[tuple[int, int]]
+) -> dict[str, list[str]]:
+    """FileIDs per channel pair that have no colocalization, because a channel was skipped."""
+    skipped = _skipped_detections(output_path)
+    missing = {
+        f"{reference}-{transform}": sorted(
+            {file_id for channel, file_id in skipped if channel in (str(reference), str(transform))}
+        )
+        for reference, transform in pairs
+    }
+    return {pair: files for pair, files in missing.items() if files}
+
+
+def forget_skipped_channels(output_path: str) -> None:
+    """Delete skipped detections and all that was made from them, so that they run again."""
+    root = Path(output_path)
+    skipped = _skipped_detections(output_path)
+    # The markers go last: after an abort the next run finishes the job
+    if skipped:
+        for name in ("summary.csv", "summary_cells.csv", ".gpu_complete"):
+            (root / name).unlink(missing_ok=True)
+    for channel, file_id in skipped:
+        folders = [f"detection_raw_c{channel}", f"detection_final_c{channel}"]
+        folders += [
+            folder.name for folder in root.glob("colocalization_*")
+            if channel in folder.name[len("colocalization_"):].split("-")
+        ]
+        for folder in folders:
+            (root / folder / f"{file_id}.parq").unlink(missing_ok=True)
+        (root / folders[0] / f"{file_id}.parq.skipped").unlink()
+
+
 class FileStatusTracker:
     """Track file processing status across the pipeline using file-based persistence.
 
@@ -80,16 +186,27 @@ class FileStatusTracker:
             cls._instance._pre_existing_files = set()
         return cls._instance
 
-    def set_output_path(self, output_path: str):
-        """Set the output path for the status file."""
-        import json
+    def set_output_path(self, output_path: str, gpu: bool = False):
+        """Set the output path for the status file and start it for a new run.
+
+        A finished summary is not built again, so files that are missing in it stay
+        failed until a run processes them. The GPU stage builds no summary: it
+        only passes these failures on ("earlier") to the CPU stage.
+        """
         self._status_file = os.path.join(output_path, ".file_status.json")
-        # Initialize or clear the status file
-        self._write_status({"files": {}, "errors": {}})
+        old = self._read_status()
+        errors = old.get("errors", {})
+        failed = old.get("earlier", {}) | {
+            name: errors.get(name)
+            for name, status in old["files"].items() if status == "failed"
+        }
+        if gpu:
+            self._write_status({"files": {}, "errors": {}, "earlier": failed})
+        else:
+            self._write_status({"files": dict.fromkeys(failed, "failed"), "errors": failed})
 
     def _read_status(self) -> dict:
         """Read status from file."""
-        import json
         if not self._status_file or not os.path.exists(self._status_file):
             return {"files": {}, "errors": {}}
         try:
@@ -100,7 +217,6 @@ class FileStatusTracker:
 
     def _write_status(self, data: dict):
         """Write status to file with locking."""
-        import json
         import fcntl
         if not self._status_file:
             return
@@ -108,6 +224,7 @@ class FileStatusTracker:
             with open(self._status_file, "w") as f:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
                 json.dump(data, f, indent=2)
+                f.flush()
                 fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         except IOError:
             pass
@@ -123,9 +240,10 @@ class FileStatusTracker:
         except (RuntimeError, KeyError):
             return None
 
-    def _update_status(self, file_id: str, status: str, error: str = None):
+    def _update_status(
+        self, file_id: str, status: str, error: str = None, cause: str = None
+    ):
         """Update status for a single file (thread-safe with file locking)."""
-        import json
         import fcntl
         status_file = self._get_status_file()
         if not status_file:
@@ -138,12 +256,16 @@ class FileStatusTracker:
                     data = json.load(f)
                 except json.JSONDecodeError:
                     data = {"files": {}, "errors": {}}
-                data["files"][file_id] = status
+                if cause:
+                    data.setdefault("causes", []).append(cause)
+                else:
+                    data["files"][file_id] = status
                 if error:
                     data["errors"][file_id] = error
                 f.seek(0)
                 f.truncate()
                 json.dump(data, f, indent=2)
+                f.flush()  # before others may read
                 fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         except (IOError, FileNotFoundError):
             pass
@@ -172,6 +294,18 @@ class FileStatusTracker:
     def mark_failed(self, file_id: str, error: str = None):
         """Mark file as failed with optional error message."""
         self._update_status(file_id, "failed", error)
+
+    def mark_task_failure(self, is_model_error: bool):
+        """Note why a task failed: a model that does not load here, or anything else."""
+        self._update_status("", "", cause="model" if is_model_error else "other")
+
+    def only_models_failed(self, failed_tasks: int) -> bool:
+        """Check if another environment may finish this run: a model stopped each failed task.
+
+        A task whose process died reports no cause, so it counts as another reason.
+        """
+        causes = self._read_status().get("causes", [])
+        return failed_tasks > 0 and causes == ["model"] * failed_tasks
 
     def get_status(self, file_id: str) -> str:
         """Get status of a file."""
@@ -478,14 +612,179 @@ def _load_configuration(path: str | os.PathLike):
     return cfg
 
 
+# Describes what the results in an output folder were made from.
+RESULTS_RECORD = ".koopa_results.json"
+
+# Whatever a run leaves behind for later runs to use again. The folders hold one file per image.
+RESULT_FOLDERS = ("preprocessed", "segmentation_*", "detection_*", "colocalization_*")
+RESULT_FILES = ("alignment.npy", "summary.csv", "summary_cells.csv", ".gpu_complete")
+
+
+def _without_folder(value: Any) -> Any:
+    """Keep only the file name of paths: a moved model is still the same model."""
+    if isinstance(value, (list, tuple)):
+        return [_without_folder(item) for item in value]
+    return os.path.basename(value.rstrip("/")) if isinstance(value, str) else value
+
+
+def _checksum(path: str | os.PathLike) -> str:
+    """SHA-256 of a file, read in pieces: Cellpose weights have more than 1 GB."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        while piece := file.read(2**20):
+            digest.update(piece)
+    return digest.hexdigest()
+
+
+def _checksums(models: str | list[str | None]) -> list[str | None]:
+    """Checksum of each model file; None for names that are no file."""
+    return [
+        _checksum(model) if model and os.path.isfile(model) else None
+        for model in ([models] if isinstance(models, str) else models or [])
+    ]
+
+
+def _cellpose_weights(config: dict[str, Any]) -> dict[str, str]:
+    """Checksums of the weights that Cellpose takes by itself when the config names no model.
+
+    Which of the two files it takes depends on its version.
+    """
+    uses_own_weights = config["brains_enabled"] or (
+        not config["cellpose_models"]
+        and (config["selection"] == "cyto" or config["method_nuclei"] == "cellpose")
+    )
+    if not uses_own_weights:
+        return {}
+    folder = Path(os.environ["CELLPOSE_LOCAL_MODELS_PATH"])
+    return {
+        name: _checksum(folder / name)
+        for name in ("cpsam", "cpsam_v2") if (folder / name).is_file()
+    }
+
+
+def add_downloaded_weights(config: dict[str, Any]) -> None:
+    """Complete the record with the weights that Cellpose downloaded while it ran.
+
+    Runs after every run, also a failed one: its finished segmentations are used again.
+    """
+    record = Path(config["output_path"]) / RESULTS_RECORD
+    run = json.loads(record.read_text())
+    run["cellpose"] = _cellpose_weights(config) | run["cellpose"]
+    record.write_text(json.dumps(run, indent=2))
+
+
+def _image_sizes(folder: str, file_ext: str) -> dict[str, int]:
+    """Bytes of each input image. An .nd file is only text, so its channel files count as well."""
+    sizes = {}
+    for path in glob.glob(os.path.join(glob.escape(folder), "**", f"*.{file_ext}"), recursive=True):
+        files = [path]
+        if file_ext == "nd":
+            files += glob.glob(f"{glob.escape(path[:-len('.nd')])}_w*")
+        name = os.path.basename(path).replace(f".{file_ext}", "")
+        sizes[name] = sum(os.path.getsize(file) for file in files)
+    return sizes
+
+
+def _describe_run(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Settings, models and images of this run, in the form they have in the saved record.
+
+    "image_names" are the images of this run, "images" the sizes of all that ever were there.
+    """
+    options = [key for section in koopa.config.CONFIGS.values() for key in section]
+    record = {
+        "settings": {
+            key: _without_folder(config[key])
+            for key in options if key not in ("input_path", "output_path")
+        },
+        "models": {
+            key: _checksums(config[key])
+            for key in ("alignment_model", "detect_models", "cellpose_models", "sego_models")
+            if key != "alignment_model" or config["alignment_enabled"]
+        },
+        "cellpose": _cellpose_weights(config),
+        "images": _image_sizes(config["input_path"], config["file_ext"]),
+    }
+    record["image_names"] = sorted(record["images"])
+    return json.loads(json.dumps(record, default=str))
+
+
+def _has_results(output: Path, name: str) -> bool:
+    """Check if a step has finished for this image."""
+    return any(
+        any(output.glob(f"{folder}/{glob.escape(name)}{extension}"))
+        for folder in RESULT_FOLDERS for extension in (".tif", ".parq")
+    )
+
+
+def _check_same_results(output: Path, run: dict[str, dict[str, Any]]) -> None:
+    """Stop if the output folder has results that this run would not make.
+
+    Luigi keeps every finished file, so a change would reach only a part of the results.
+    """
+    if not any(any(output.glob(pattern)) for pattern in RESULT_FOLDERS + RESULT_FILES):
+        return
+    record = output / RESULTS_RECORD
+    if not record.exists():
+        raise SystemExit(
+            f"The settings that made the results in {output} are not known: "
+            f"{RESULTS_RECORD} is missing (version 0.1.1 and older did not write it).\n"
+            "Set output_path to a new output folder."
+        )
+    before = json.loads(record.read_text())
+    changed = [
+        f"  {key}: {before['settings'].get(key)} -> {value}"
+        for key, value in run["settings"].items() if before["settings"].get(key) != value
+    ]
+    changed += [
+        f"  {key}: same name, but not the same model file"
+        for key, checksums in run["models"].items() if before["models"].get(key) != checksums
+    ]
+    changed += [
+        f"  Cellpose weights {name}: not the same file"
+        for name, checksum in run["cellpose"].items()
+        if before["cellpose"].get(name, checksum) != checksum
+    ]
+    # Without a summary, images may come and go, and a broken one may be exported again
+    summary = (output / "summary.csv").exists()
+    if summary:
+        names_before, names = set(before["image_names"]), set(run["image_names"])
+        changed += [f"  image {name}: removed" for name in sorted(names_before - names)]
+        changed += [f"  image {name}: added" for name in sorted(names - names_before)]
+    changed += [
+        f"  image {name}: same name, but not the same file size"
+        for name, size in run["images"].items()
+        if before["images"].get(name, size) != size
+        and (summary or _has_results(output, name))
+    ]
+    if changed:
+        raise SystemExit(
+            f"The results in {output} were made from something else:\n"
+            + "\n".join(changed)
+            + "\nSet output_path to a new output folder, or undo these changes."
+        )
+    # Images and weights that are away now may come back
+    for files in ("images", "cellpose"):
+        run[files] = before[files] | run[files]
+
+
 def set_configuration(path: str | os.PathLike) -> None:
+    """Load the config for all tasks and save it in the output folder.
+
+    Stops when that folder has results of other settings, models or images.
+    """
     cfg = _load_configuration(path)
     config = koopa.config.flatten_config(cfg)
 
-    # Save config
-    cfg = koopa.config.add_versioning(cfg)
-    fname_config = os.path.join(config["output_path"], "koopa.cfg")
-    koopa.io.save_config(fname_config, cfg)
+    # A shared folder with Cellpose models is set with CELLPOSE_MODELS_PATH
+    os.environ["CELLPOSE_LOCAL_MODELS_PATH"] = (
+        os.environ.get("CELLPOSE_MODELS_PATH") or os.path.expanduser("~/.cellpose")
+    )
+
+    output = Path(config["output_path"])
+    run = _describe_run(config)
+    _check_same_results(output, run)
+    koopa.io.save_config(output / "koopa.cfg", koopa.config.add_versioning(cfg))
+    (output / RESULTS_RECORD).write_text(json.dumps(run, indent=2))
 
     # Set luigi config
     luigi_config = luigi.configuration.get_config()
@@ -499,13 +798,6 @@ def set_configuration(path: str | os.PathLike) -> None:
 
     # Store config path in environment variable so worker processes can reload it
     os.environ["KOOPA_CONFIG_PATH"] = str(path)
-
-    # Cellpose model path: env var > FMI shared path > user home
-    fmi_cellpose = "/tungstenfs/scratch/gchao/.cellpose"
-    cellpose_path = os.environ.get("CELLPOSE_MODELS_PATH")
-    if not cellpose_path:
-        cellpose_path = fmi_cellpose if os.path.isdir(fmi_cellpose) else os.path.expanduser("~/.cellpose")
-    os.environ["CELLPOSE_LOCAL_MODELS_PATH"] = cellpose_path
 
 
 def get_configuration() -> dict[str, Any]:
@@ -544,7 +836,16 @@ def get_configuration() -> dict[str, Any]:
     return config
 
 
-class LuigiFileTask(luigi.Task):
+class FailureReport(luigi.Task):
+    """Base of all tasks: reports the cause of a failure to the main process."""
+
+    def on_failure(self, exception):
+        """Tell the main process whether a model of another environment caused the failure."""
+        file_tracker.mark_task_failure(is_model_load_error(exception))
+        return super().on_failure(exception)
+
+
+class LuigiFileTask(FailureReport):
     FileID = luigi.Parameter()
     gpu = luigi.BoolParameter(default=False, significant=False)
     skip_incompatible = luigi.BoolParameter(default=False, significant=False)
@@ -672,7 +973,7 @@ def format_environment_info(info: dict[str, Any] | None = None) -> str:
     return "\n".join(lines)
 
 
-class LuigiTask(luigi.Task):
+class LuigiTask(FailureReport):
     skip_incompatible = luigi.BoolParameter(default=False, significant=False)
 
     def __init__(self, *args, **kwargs):

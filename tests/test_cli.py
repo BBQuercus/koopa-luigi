@@ -31,7 +31,7 @@ def pipeline(tmp_path, monkeypatch, caplog):
     )
     config = {
         "input_path": str(tmp_path), "output_path": str(tmp_path),
-        "file_ext": "companion.ome",
+        "file_ext": "companion.ome", "coloc_enabled": False,
     }
     tracker = FileStatusTracker()
     monkeypatch.setattr(cli, "file_tracker", tracker)
@@ -41,6 +41,7 @@ def pipeline(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(luigi.configuration, "get_config", lambda: luigi_config)
     monkeypatch.setattr(cli.cli_args, "_parse_args", lambda: args)
     monkeypatch.setattr(cli.util, "set_configuration", lambda path: None)
+    monkeypatch.setattr(cli.util, "add_downloaded_weights", lambda config: None)
     monkeypatch.setattr(cli.util, "get_configuration", lambda: config)
     monkeypatch.setattr(cli.util, "set_logging", lambda **kwargs: None)
     monkeypatch.setattr(cli.util, "get_environment_info", lambda: {
@@ -61,6 +62,7 @@ def pipeline(tmp_path, monkeypatch, caplog):
     result = SimpleNamespace(
         status=LuigiStatusCode.SUCCESS,
         summary_text="Luigi Execution Summary: final task did not run",
+        worker=SimpleNamespace(_add_task_history=[]),
     )
 
     def build(tasks, **kwargs):
@@ -166,6 +168,21 @@ def test_build_exception_records_traceback(pipeline, caplog):
     assert error.value.code == 1
     assert "scheduler unavailable" in caplog.text
     assert any(record.exc_info for record in caplog.records)
+
+
+def test_record_that_cannot_be_completed_hides_no_error(pipeline, caplog, monkeypatch):
+    monkeypatch.setattr(
+        cli.util, "add_downloaded_weights", Mock(side_effect=PermissionError("read-only folder"))
+    )
+    pipeline.write_outputs()
+    cli.main()
+    assert "read-only folder" in caplog.text
+
+    pipeline.build.side_effect = RuntimeError("scheduler unavailable")
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    assert "scheduler unavailable" in caplog.text
 
 
 @pytest.mark.parametrize("file_status", ["failed", "processing", "pending", "none"])

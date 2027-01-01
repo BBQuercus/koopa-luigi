@@ -6,7 +6,7 @@ SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 if [ ! -d "$SCRIPT_DIR/venv_modern" ]; then
     echo "Error: Modern environment not found."
     echo "Run: ./setup_envs.sh /path/to/koopa"
-    exit 1
+    exit 3
 fi
 
 source "$SCRIPT_DIR/venv_modern/bin/activate"

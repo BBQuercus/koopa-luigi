@@ -99,7 +99,7 @@ def main() -> None:
 
     # Initialize file tracker with output path for cross-process persistence
     file_tracker.reset()
-    file_tracker.set_output_path(config["output_path"])
+    file_tracker.set_output_path(config["output_path"], gpu=args.gpu)
 
     # Suppress Keras/TensorFlow progress bars
     _suppress_keras_progress()
@@ -126,6 +126,7 @@ def main() -> None:
     logger.info("")
 
     # Store skip_incompatible in config for tasks to access
+    util.forget_skipped_channels(config["output_path"])
     luigi_config = luigi.configuration.get_config()
     luigi_config.set("core", "skip_incompatible", str(args.skip_incompatible))
     # Keep our logging handlers: Luigi warnings and tracebacks go to koopa.log.
@@ -152,6 +153,11 @@ def main() -> None:
         logger.exception("Luigi pipeline execution failed")
         _handle_pipeline_error(logger, e, config)
         raise SystemExit(1)
+    finally:
+        try:
+            util.add_downloaded_weights(config)
+        except Exception as e:  # must not hide the error of the run itself
+            logger.warning(f"Could not complete {util.RESULTS_RECORD}: {e}")
 
     build_ok = result.status in (
         LuigiStatusCode.SUCCESS,
@@ -179,6 +185,17 @@ def main() -> None:
 
     for line in file_tracker.format_summary(pipeline_complete=pipeline_ok):
         logger.info(line)
+    for channel, count in util.skipped_channels(config["output_path"]).items():
+        logger.warning(
+            f"  Channel {channel} was SKIPPED in {count} file(s): its model does not load "
+            "in this environment. Its spots are missing in the summary, not zero."
+        )
+    pairs = config["coloc_channels"] if config["coloc_enabled"] else []
+    for pair, files in util.missing_colocalizations(config["output_path"], pairs).items():
+        logger.warning(
+            f"  Colocalization {pair} is MISSING in {len(files)} file(s): {', '.join(files)}. "
+            f"Their coloc_particle_{pair} is empty: unknown, not \"no partner\"."
+        )
     _log_output_summary(logger, config)
 
     if not pipeline_ok:
@@ -211,7 +228,12 @@ def main() -> None:
             for p in missing_outputs:
                 logger.error(f"  {p}")
         logger.error(result.summary_text)
-        raise SystemExit(1)
+        # Luigi has no public list of its tasks; its own summary reads this one as well
+        failed_tasks = sum(
+            status in ("FAILED", "UNKNOWN") for _, status, _ in result.worker._add_task_history
+        )
+        only_models = file_tracker.only_models_failed(failed_tasks)
+        raise SystemExit(util.EXIT_MODEL_NOT_LOADED if only_models else 1)
     else:
         for line in BANNER_SUCCESS.strip().split("\n"):
             logger.info(line)

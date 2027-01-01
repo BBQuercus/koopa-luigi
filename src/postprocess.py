@@ -19,6 +19,27 @@ from .util import log_timing
 from .util import file_tracker
 
 
+def one_row_per_spot(tables: list[pd.DataFrame]) -> pd.DataFrame:
+    """Combine the spot tables of one image.
+
+    Each colocalization table has all spots of its two channels, in the order of the
+    detection. So a channel in several pairs gets the partner columns of all of them.
+    """
+    channels = {}
+    for table in tables:
+        if table.empty:
+            continue
+        for channel, spots in table.groupby("channel"):
+            spots = spots.reset_index(drop=True)
+            known = channels.get(channel)
+            if known is not None:
+                spots = known.join(spots[spots.columns.difference(known.columns)])
+            channels[channel] = spots
+    # The empty tables keep their columns
+    empty = [table.iloc[:0] for table in tables]
+    return pd.concat([*channels.values(), *empty], ignore_index=True)
+
+
 class Merge(LuigiTask):
     """Merge all analysis files into a single summary file."""
 
@@ -61,11 +82,11 @@ class Merge(LuigiTask):
             else:
                 dfs.append(result)
 
-        # Save final outputs. pd.concat raises on an empty list, so fall back
-        # to an empty DataFrame when every file was skipped.
+        # Without any spots, the tables have no rows but still the basic columns
+        headers = (["FileID", "x", "y", "frame", "channel", "cell_id"], ["FileID", "cell_id"])
         for idx, target in enumerate(self.output()):
-            frames = [i[idx] for i in dfs if i is not None]
-            df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+            frames = [i[idx] for i in dfs] or [pd.DataFrame(columns=headers[idx])]
+            df = pd.concat(frames, ignore_index=True)
             koopa.io.save_csv(target.path, df)
 
         # Summary statistics
@@ -204,7 +225,7 @@ class Merge(LuigiTask):
 
         # Load spot detection results
         try:
-            df = pd.concat([koopa.io.load_parquet(i.output().path) for i in req_spots])
+            df = one_row_per_spot([koopa.io.load_parquet(i.output().path) for i in req_spots])
         except Exception as e:
             self.logger.error(f"[{fname}] Failed to load spot detection results: {e}")
             raise

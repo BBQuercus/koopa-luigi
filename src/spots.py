@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import gc
 import os
 import sys
@@ -30,8 +32,17 @@ import koopa.detect
 import koopa.io
 import koopa.track
 import luigi
+import numpy as np
+import pandas as pd
 
-from .util import LuigiFileTask, log_timing
+from .util import (
+    LuigiFileTask,
+    ModelLoadError,
+    is_skipped,
+    is_version_mismatch,
+    log_timing,
+    mark_skipped,
+)
 from .preprocess import Preprocess
 
 
@@ -56,8 +67,6 @@ class Detect(LuigiFileTask):
         return luigi.LocalTarget(fname_out)
 
     def run(self):
-        import pandas as pd
-
         model_path = self.config["detect_models"][self.index_list]
         model_name = os.path.basename(model_path)
 
@@ -76,11 +85,7 @@ class Detect(LuigiFileTask):
         except (TypeError, KeyError, Exception) as e:
             error_msg = str(e)
 
-            # Determine if it's a compatibility issue
-            is_compatibility_issue = any(
-                kw in error_msg
-                for kw in ["trainable", "SpatialDropout2D", "Functional", "keras"]
-            )
+            is_compatibility_issue = is_version_mismatch(error_msg)
 
             if self.skip_incompatible:
                 self.logger.warning(
@@ -89,6 +94,7 @@ class Detect(LuigiFileTask):
                 )
                 df = pd.DataFrame(columns=["x", "y", "z", "probability"])
                 df.insert(loc=0, column="FileID", value=self.FileID)
+                mark_skipped(self.output().path)
                 koopa.io.save_parquet(self.output().path, df)
                 return
 
@@ -115,7 +121,7 @@ class Detect(LuigiFileTask):
                 )
                 self.logger.error("  3. Retrain the model with your current TF version")
             self.logger.error("=" * 60)
-            raise
+            raise ModelLoadError(f"{model_name}: {error_msg}") from e
 
         # Run detection
         with log_timing(self.logger, "spot detection", self.FileID):
@@ -146,7 +152,11 @@ class Track(LuigiFileTask):
         self.index_channel = self.config["detect_channels"][self.index_list]
 
     def requires(self):
-        return Detect(FileID=self.FileID, index_list=self.index_list)
+        return Detect(
+            FileID=self.FileID,
+            index_list=self.index_list,
+            skip_incompatible=self.skip_incompatible,
+        )
 
     def output(self):
         fname_out = os.path.join(
@@ -195,6 +205,27 @@ class Track(LuigiFileTask):
         self.logger.info(
             f"[{self.FileID}] Channel {self.index_channel}: {n_tracks} tracks from {len(df)} spots"
         )
+
+
+def _spots_without_partner(
+    task: ColocalizeFrame | ColocalizeTrack, df_reference: pd.DataFrame, df_transform: pd.DataFrame
+) -> pd.DataFrame | None:
+    """Spots of the other channel if one of the pair was skipped (--skip-incompatible), else None.
+
+    The partner column stays empty: whether these spots colocalize is unknown.
+    """
+    skipped = [
+        channel
+        for channel in (task.channel_reference, task.channel_transform)
+        if is_skipped(task.config["output_path"], channel, task.FileID)
+    ]
+    if not skipped:
+        return None
+    task.logger.warning(
+        f"[{task.FileID}] No colocalization {task.name}: channel {skipped[0]} was skipped"
+    )
+    df = df_reference if len(df_reference) else df_transform
+    return df.assign(**{f"coloc_particle_{task.name}": np.nan})
 
 
 class ColocalizeFrame(LuigiFileTask):
@@ -265,13 +296,17 @@ class ColocalizeFrame(LuigiFileTask):
                     f"(ref: {len(df_reference)}, transform: {len(df_transform)} spots)"
                 )
 
-            df = koopa.colocalize.colocalize_frames(
-                df_reference,
-                df_transform,
-                self.name,
-                self.config["z_distance"] if self.config["do_3d"] else 1,
-                self.config["distance_cutoff"],
-            )
+            for spots in (df_reference, df_transform):
+                spots[f"particle_{self.name}"] = spots.index + 1
+            df = _spots_without_partner(self, df_reference, df_transform)
+            if df is None:
+                df = koopa.colocalize.colocalize_frames(
+                    df_reference,
+                    df_transform,
+                    self.name,
+                    self.config["z_distance"] if self.config["do_3d"] else 1,
+                    self.config["distance_cutoff"],
+                )
 
         koopa.io.save_parquet(self.output().path, df)
         self.logger.info(
@@ -333,13 +368,21 @@ class ColocalizeTrack(LuigiFileTask):
                     f"(ref: {len(df_reference)}, transform: {len(df_transform)} tracks)"
                 )
 
-            df = koopa.colocalize.colocalize_tracks(
-                df_reference,
-                df_transform,
-                self.name,
-                self.config["min_frames"],
-                self.config["distance_cutoff"],
-            )
+            # koopa counts tracks from 0 here; save them like ColocalizeFrame: from 1, 0 = none
+            particle, partner = f"particle_{self.name}", f"coloc_particle_{self.name}"
+            for tracks in (df_reference, df_transform):
+                tracks[particle] = tracks["particle"] if len(tracks) else 0
+            df = _spots_without_partner(self, df_reference, df_transform)
+            if df is None:
+                df = koopa.colocalize.colocalize_tracks(
+                    df_reference,
+                    df_transform,
+                    self.name,
+                    self.config["min_frames"] - 1,  # koopa wants more frames than this
+                    self.config["distance_cutoff"],
+                )
+                df[partner] = (df[partner] + 1).fillna(0).astype(int)
+            df[particle] += 1
 
         koopa.io.save_parquet(self.output().path, df)
         self.logger.info(
