@@ -61,6 +61,7 @@ def pipeline(tmp_path, monkeypatch, caplog):
     result = SimpleNamespace(
         status=LuigiStatusCode.SUCCESS,
         summary_text="Luigi Execution Summary: final task did not run",
+        worker=SimpleNamespace(_add_task_history=[]),
     )
 
     def build(tasks, **kwargs):

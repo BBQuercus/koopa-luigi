@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import glob
+import hashlib
+import json
 import logging
 import os
 import sys
@@ -88,12 +91,11 @@ def is_model_load_error(error: BaseException) -> bool:
     """
     if isinstance(error, ModelLoadError):
         return True
-    frames = traceback.extract_tb(error.__traceback__)
+    frames = [frame for frame, _ in traceback.walk_tb(error.__traceback__)]
     if isinstance(error, ImportError):
-        modules = {(error.name or "").split(".")[0]}
-        modules.update(part for frame in frames for part in Path(frame.filename).parts)
-        return not MODEL_LIBRARIES.isdisjoint(modules)
-    return any(frame.name == "load_model" for frame in frames)
+        modules = [error.name or "", *(frame.f_globals.get("__name__", "") for frame in frames)]
+        return not MODEL_LIBRARIES.isdisjoint(module.split(".")[0] for module in modules)
+    return any(frame.f_code.co_name == "load_model" for frame in frames)
 
 
 def mark_skipped(detection_path: str) -> None:
@@ -191,7 +193,6 @@ class FileStatusTracker:
         failed until a run processes them. The GPU stage builds no summary: it
         only passes these failures on ("earlier") to the CPU stage.
         """
-        import json
         self._status_file = os.path.join(output_path, ".file_status.json")
         old = self._read_status()
         errors = old.get("errors", {})
@@ -206,7 +207,6 @@ class FileStatusTracker:
 
     def _read_status(self) -> dict:
         """Read status from file."""
-        import json
         if not self._status_file or not os.path.exists(self._status_file):
             return {"files": {}, "errors": {}}
         try:
@@ -217,7 +217,6 @@ class FileStatusTracker:
 
     def _write_status(self, data: dict):
         """Write status to file with locking."""
-        import json
         import fcntl
         if not self._status_file:
             return
@@ -245,7 +244,6 @@ class FileStatusTracker:
         self, file_id: str, status: str, error: str = None, cause: str = None
     ):
         """Update status for a single file (thread-safe with file locking)."""
-        import json
         import fcntl
         status_file = self._get_status_file()
         if not status_file:
@@ -301,9 +299,13 @@ class FileStatusTracker:
         """Note why a task failed: a model that does not load here, or anything else."""
         self._update_status("", "", cause="model" if is_model_error else "other")
 
-    def only_models_failed(self) -> bool:
-        """Check if another environment may finish this run: no task failed for another reason."""
-        return set(self._read_status().get("causes", [])) == {"model"}
+    def only_models_failed(self, failed_tasks: int) -> bool:
+        """Check if another environment may finish this run: a model stopped each failed task.
+
+        A task whose process died reports no cause, so it counts as another reason.
+        """
+        causes = self._read_status().get("causes", [])
+        return failed_tasks > 0 and causes == ["model"] * failed_tasks
 
     def get_status(self, file_id: str) -> str:
         """Get status of a file."""
@@ -610,6 +612,16 @@ def _load_configuration(path: str | os.PathLike):
     return cfg
 
 
+# Describes what the results in an output folder were made from.
+RESULTS_RECORD = ".koopa_results.json"
+
+# Whatever a run leaves behind for later runs to use again.
+RESULT_PATTERNS = (
+    "alignment.npy", "preprocessed", "segmentation_*", "detection_*", "colocalization_*",
+    "summary*.csv", ".gpu_complete",
+)
+
+
 def _without_folder(value: Any) -> Any:
     """Keep only the file name of paths: a moved model is still the same model."""
     if isinstance(value, (list, tuple)):
@@ -617,47 +629,99 @@ def _without_folder(value: Any) -> Any:
     return os.path.basename(value.rstrip("/")) if isinstance(value, str) else value
 
 
-def _check_same_settings(config: dict[str, Any], saved_configs: list[Path]) -> None:
-    """Stop if the output folder has results that were made with other settings.
+def _checksums(models: str | list[str | None]) -> list[str | None]:
+    """SHA-256 of each model file; None for names that are no file."""
+    return [
+        hashlib.sha256(Path(model).read_bytes()).hexdigest()
+        if model and os.path.isfile(model) else None
+        for model in ([models] if isinstance(models, str) else models or [])
+    ]
 
-    Luigi keeps every finished file, so a new setting would reach only a part of the results.
+
+def _image_sizes(folder: str, file_ext: str) -> dict[str, int]:
+    """Bytes of each input image. An .nd file is only text, so its channel files count as well."""
+    sizes = {}
+    for path in glob.glob(os.path.join(glob.escape(folder), "**", f"*.{file_ext}"), recursive=True):
+        files = [path]
+        if file_ext == "nd":
+            files += glob.glob(f"{glob.escape(path[:-len('.nd')])}_w*")
+        name = os.path.basename(path).replace(f".{file_ext}", "")
+        sizes[name] = sum(os.path.getsize(file) for file in files)
+    return sizes
+
+
+def _describe_run(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Settings, models and images of this run, in the form they have in the saved record."""
+    options = [key for section in koopa.config.CONFIGS.values() for key in section]
+    record = {
+        "settings": {
+            key: _without_folder(config[key])
+            for key in options if key not in ("input_path", "output_path")
+        },
+        "models": {
+            key: _checksums(config[key])
+            for key in ("alignment_model", "detect_models", "cellpose_models", "sego_models")
+            if key != "alignment_model" or config["alignment_enabled"]
+        },
+        "images": _image_sizes(config["input_path"], config["file_ext"]),
+    }
+    return json.loads(json.dumps(record, default=str))
+
+
+def _check_same_results(output: Path, run: dict[str, dict[str, Any]]) -> None:
+    """Stop if the output folder has results that this run would not make.
+
+    Luigi keeps every finished file, so a change would reach only a part of the results.
     """
-    output = Path(config["output_path"])
-    has_results = (output / "preprocessed").exists() or (output / "alignment.npy").exists()
-    saved = next((path for path in saved_configs if path.exists()), None)
-    if not has_results or saved is None:
+    if not any(any(output.glob(pattern)) for pattern in RESULT_PATTERNS):
         return
-    before = koopa.config.flatten_config(koopa.io.load_config(saved))
+    record = output / RESULTS_RECORD
+    if not record.exists():
+        raise SystemExit(
+            f"The settings that made the results in {output} are not known: "
+            f"{RESULTS_RECORD} is missing (version 0.1.1 and older did not write it).\n"
+            "Set output_path to a new output folder."
+        )
+    before = json.loads(record.read_text())
     changed = [
-        f"  {key}: {before.get(key)} -> {value}"
-        for key, value in config.items()
-        if key not in ("input_path", "output_path")
-        and _without_folder(before.get(key)) != _without_folder(value)
+        f"  {key}: {before['settings'].get(key)} -> {value}"
+        for key, value in run["settings"].items() if before["settings"].get(key) != value
+    ]
+    changed += [
+        f"  {key}: same name, but not the same model file"
+        for key, checksums in run["models"].items() if before["models"].get(key) != checksums
+    ]
+    # An image without results, for example a broken one, may be exported again
+    summary = (output / "summary.csv").exists()
+    changed += [
+        f"  image {name}: same name, but not the same file size"
+        for name, size in run["images"].items()
+        if before["images"].get(name, size) != size
+        and (summary or any(output.glob(f"*/{glob.escape(name)}.*")))
     ]
     if changed:
         raise SystemExit(
-            f"The results in {output} were made with other settings:\n"
+            f"The results in {output} were made from something else:\n"
             + "\n".join(changed)
-            + "\nSet output_path to a new output folder, or use the earlier settings again."
+            + "\nSet output_path to a new output folder, or undo these changes."
         )
+    # Images that are away now may come back
+    run["images"] = before["images"] | run["images"]
 
 
 def set_configuration(path: str | os.PathLike) -> None:
     """Load the config for all tasks and save it in the output folder.
 
-    Stops when that folder has results of other settings.
+    Stops when that folder has results of other settings, models or images.
     """
     cfg = _load_configuration(path)
     config = koopa.config.flatten_config(cfg)
 
-    # People also edit and reuse the koopa.cfg in the output folder, so a second
-    # copy holds the settings of the results.
     output = Path(config["output_path"])
-    saved_configs = [output / ".koopa_results.cfg", output / "koopa.cfg"]
-    _check_same_settings(config, saved_configs)
-    cfg = koopa.config.add_versioning(cfg)
-    for saved in saved_configs:
-        koopa.io.save_config(saved, cfg)
+    run = _describe_run(config)
+    _check_same_results(output, run)
+    koopa.io.save_config(output / "koopa.cfg", koopa.config.add_versioning(cfg))
+    (output / RESULTS_RECORD).write_text(json.dumps(run, indent=2))
 
     # Set luigi config
     luigi_config = luigi.configuration.get_config()

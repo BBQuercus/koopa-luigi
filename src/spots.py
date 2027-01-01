@@ -296,6 +296,8 @@ class ColocalizeFrame(LuigiFileTask):
                     f"(ref: {len(df_reference)}, transform: {len(df_transform)} spots)"
                 )
 
+            for spots in (df_reference, df_transform):
+                spots[f"particle_{self.name}"] = spots.index + 1
             df = _spots_without_partner(self, df_reference, df_transform)
             if df is None:
                 df = koopa.colocalize.colocalize_frames(
@@ -366,21 +368,21 @@ class ColocalizeTrack(LuigiFileTask):
                     f"(ref: {len(df_reference)}, transform: {len(df_transform)} tracks)"
                 )
 
+            # koopa counts tracks from 0 here; save them like ColocalizeFrame: from 1, 0 = none
+            particle, partner = f"particle_{self.name}", f"coloc_particle_{self.name}"
+            for tracks in (df_reference, df_transform):
+                tracks[particle] = tracks["particle"] if len(tracks) else 0
             df = _spots_without_partner(self, df_reference, df_transform)
             if df is None:
-                particle, partner = f"particle_{self.name}", f"coloc_particle_{self.name}"
-                for tracks in (df_reference, df_transform):
-                    tracks[particle] = tracks["particle"] if len(tracks) else 0
                 df = koopa.colocalize.colocalize_tracks(
                     df_reference,
                     df_transform,
                     self.name,
-                    self.config["min_frames"],
+                    self.config["min_frames"] - 1,  # koopa wants more frames than this
                     self.config["distance_cutoff"],
                 )
-                # koopa counts tracks from 0 here; save them like ColocalizeFrame: from 1, 0 = none
-                df[particle] += 1
                 df[partner] = (df[partner] + 1).fillna(0).astype(int)
+            df[particle] += 1
 
         koopa.io.save_parquet(self.output().path, df)
         self.logger.info(

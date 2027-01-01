@@ -223,9 +223,12 @@ def main() -> None:
             for p in missing_outputs:
                 logger.error(f"  {p}")
         logger.error(result.summary_text)
-        raise SystemExit(
-            util.EXIT_MODEL_NOT_LOADED if file_tracker.only_models_failed() else 1
+        # Luigi has no public list of its tasks; its own summary reads this one as well
+        failed_tasks = sum(
+            status in ("FAILED", "UNKNOWN") for _, status, _ in result.worker._add_task_history
         )
+        only_models = file_tracker.only_models_failed(failed_tasks)
+        raise SystemExit(util.EXIT_MODEL_NOT_LOADED if only_models else 1)
     else:
         for line in BANNER_SUCCESS.strip().split("\n"):
             logger.info(line)

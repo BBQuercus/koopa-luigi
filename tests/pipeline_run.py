@@ -1,7 +1,8 @@
 """Run koopa-luigi in this process with stand-in spot models: `pipeline_run.py <koopa-luigi args>`.
 
 A model file names the environment that can load it: "any" or "modern" (KOOPA_TEST_ENV=modern).
-"modern, reworded" fails like deepblink does, without a word about Keras.
+"modern, reworded" fails like deepblink does, without a word about Keras; "crash" ends the process.
+KOOPA_TEST_NO_PARQUET=1 takes the Parquet engines away.
 Loaded models find the bright pixels. Segmentation, tracking and merging are the real ones.
 """
 
@@ -17,6 +18,8 @@ import pandas as pd
 def load_model(path):
     with open(path) as file:
         environment, _, reworded = file.read().partition(", ")
+        if environment == "crash":
+            os._exit(1)
         if environment not in ("any", os.environ.get("KOOPA_TEST_ENV")):
             if reworded:
                 raise ValueError(f"Model '{path}' could not be imported.")
@@ -33,6 +36,8 @@ def detect_image(image, index_channel, model, _refinement_radius):
     return df.assign(channel=index_channel)
 
 
+if os.environ.get("KOOPA_TEST_NO_PARQUET"):
+    sys.modules["pyarrow"] = sys.modules["fastparquet"] = None
 deepblink.io.load_model = load_model
 koopa.detect.detect_image = detect_image
 

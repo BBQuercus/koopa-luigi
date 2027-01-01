@@ -28,28 +28,30 @@ class Experiment:
         (path / "in").mkdir()
         self.output.mkdir()
 
-    def image(self, name: str, spots: tuple[int, int], first: tuple[int, int] = (0, 0)) -> None:
-        """Two channels, five planes, one cell; so many spots per channel, seen in all planes.
+    def image(
+        self, name: str, spots: tuple[int, ...], first: tuple[int, ...] = (0, 0, 0), size: int = 256
+    ) -> None:
+        """One channel per count, five planes, one cell; so many spots, seen in all planes.
 
-        The spots sit on the same places in both channels, counted from place `first`.
+        The spots sit on the same places in all channels, counted from place `first`.
         """
-        image = np.full((2, 5, 256, 256), 100, dtype=np.uint16)
+        image = np.full((len(spots), 5, size, size), 100, dtype=np.uint16)
         image[:, :, 60:200, 60:200] = 5_000
         for channel, count in enumerate(spots):
             for n in range(first[channel], first[channel] + count):
                 image[channel, :, 80 + 20 * n, 100] = 65_000
         tifffile.imwrite(self.path / "in" / f"{name}.tif", image)
 
-    def config(self, models: tuple[str, str], **options: object) -> None:
-        """Write koopa.cfg; models are the contents of the two model files."""
+    def config(self, models: tuple[str, ...], **options: object) -> None:
+        """Write koopa.cfg; models are the contents of the model files, one per channel."""
         for channel, content in enumerate(models):
             (self.path / f"model{channel}.h5").write_text(content)
         options = {
             "input_path": self.path / "in",
             "output_path": self.output,
             "file_ext": "tif",
-            "detect_channels": "[0, 1]",
-            "detect_models": [str(self.path / f"model{c}.h5") for c in (0, 1)],
+            "detect_channels": list(range(len(models))),
+            "detect_models": [str(self.path / f"model{c}.h5") for c in range(len(models))],
             "selection": "nuclei",
             "min_size_nuclei": 100,
             "min_size_cyto": 100,
@@ -62,12 +64,16 @@ class Experiment:
             lines.append(f"{key} = {options[key]}" if key in options else line)
         (self.path / "koopa.cfg").write_text("\n".join(lines))
 
-    def run(self, *args: str, environment: str = "legacy") -> subprocess.CompletedProcess:
+    def run(
+        self, *args: str, environment: str = "legacy", **variables: str
+    ) -> subprocess.CompletedProcess:
         """Start koopa-luigi like a person does, in a new process."""
         return subprocess.run(
             [sys.executable, RUNNER, "--config", self.path / "koopa.cfg", "--workers", "1", *args],
             cwd=ROOT,
-            env={**os.environ, "PYTHONPATH": str(ROOT), "KOOPA_TEST_ENV": environment},
+            env={
+                **os.environ, "PYTHONPATH": str(ROOT), "KOOPA_TEST_ENV": environment, **variables
+            },
             capture_output=True,
             text=True,
         )
@@ -299,6 +305,59 @@ def test_channel_without_spots_has_no_partners(experiment, mode):
     assert (summary["coloc_particle_0-1"] == 0).all()
 
 
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("skip", [False, True])
+def test_each_detection_is_one_row_with_overlapping_pairs(experiment, mode, skip):
+    """Channel 0 is in both pairs: its spots carry both partners in one row."""
+    experiment.image("good", spots=(3, 1, 2), first=(0, 0, 1))
+    experiment.config(
+        models=("any", "any", "modern"),
+        **MODES[mode],
+        coloc_enabled=True,
+        coloc_channels="[(0, 1), (0, 2)]",
+    )
+    result = (
+        experiment.run("--skip-incompatible") if skip else experiment.run(environment="modern")
+    )
+    assert result.returncode == 0, result.stdout
+    planes = 5 if mode == "timeseries" else 1
+    detected = {("good", 0): 3 * planes, ("good", 1): planes, ("good", 2): 2 * planes}
+    if skip:
+        del detected["good", 2]
+    assert experiment.spots() == detected
+
+    summary = pd.read_csv(experiment.output / "summary.csv")
+    reference = summary[summary["channel"] == 0].drop_duplicates("y").sort_values("y")
+    if mode == "3d":  # tracks are numbered by brightness there, and all are equally bright
+        reference = reference.assign(**{"coloc_particle_0-2": reference["coloc_particle_0-2"] > 0})
+        assert skip or list(reference["coloc_particle_0-2"]) == [False, True, True]
+        return
+    assert list(reference["particle_0-2"]) == [1, 2, 3]
+    assert list(reference["coloc_particle_0-1"]) == [1, 0, 0]
+    partners = reference["coloc_particle_0-2"]
+    assert partners.isna().all() if skip else list(partners) == [0, 1, 2]
+
+
+@pytest.mark.parametrize(("min_frames", "pairs"), [(5, 1), (6, 0)])
+def test_tracks_are_partners_from_min_frames_on(experiment, min_frames, pairs):
+    """The two tracks are together in all five frames."""
+    experiment.image("good", spots=(1, 1))
+    experiment.config(models=("any", "any"), do_timeseries=True, min_frames=min_frames, **COLOC)
+    result = experiment.run()
+    assert result.returncode == 0, result.stdout
+    summary = pd.read_csv(experiment.output / "summary.csv")
+    assert set(summary["coloc_particle_0-1"]) == {pairs}
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_skipped_partner_leaves_the_same_columns(experiment, mode):
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "modern"), **MODES[mode], **COLOC)
+    assert experiment.run("--skip-incompatible").returncode == 0
+    summary = pd.read_csv(experiment.output / "summary.csv")
+    assert set(summary["particle_0-1"]) == {1, 2, 3}
+
+
 def test_changed_setting_needs_a_new_output_folder(experiment):
     """Old results stay as they are, also if the changed config is the one in that folder."""
     experiment.image("good", spots=(3, 2))
@@ -331,6 +390,62 @@ def test_moved_files_are_no_changed_setting(experiment):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_saved_config_continues_its_own_results(experiment):
+    """The koopa.cfg in the output folder also holds a version and a time; they are no setting."""
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 0
+    copy = shutil.copy(experiment.output / "koopa.cfg", experiment.path / "copy.cfg")
+    assert experiment.run().returncode == 0
+    again = experiment.run("--config", copy)
+    assert again.returncode == 0, again.stderr
+
+
+@pytest.mark.parametrize("left", ["preprocessed", "summary.csv"])
+def test_results_of_unknown_settings_need_a_new_output_folder(experiment, left):
+    """Version 0.1.1 saved only koopa.cfg, and people edit that file."""
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 0
+    for path in experiment.output.iterdir():
+        if path.name not in (left, "koopa.cfg"):
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+    result = experiment.run()
+    assert result.returncode == 1
+    assert "new output folder" in result.stderr
+
+
+def test_other_image_or_model_of_the_same_name_needs_a_new_output_folder(experiment):
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 0
+
+    experiment.config(models=("any", "any, retrained"))
+    model = experiment.run()
+    assert model.returncode == 1
+    assert "detect_models" in model.stderr
+
+    experiment.config(models=("any", "any"))
+    experiment.image("good", spots=(1, 1), size=300)
+    image = experiment.run()
+    assert image.returncode == 1
+    assert "image good" in image.stderr
+    assert experiment.spots() == {("good", 0): 3, ("good", 1): 2}
+
+
+def test_broken_image_can_be_exported_again(experiment):
+    """It has no results yet, so the finished images stay and the run goes on."""
+    experiment.image("good", spots=(3, 2))
+    broken = experiment.path / "in" / "again.tif"
+    broken.write_bytes(b"no image")
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 1
+    experiment.image("again", spots=(1, 1))
+    result = experiment.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert experiment.spots()["again", 0] == 1
+
+
 def test_setting_can_be_corrected_before_there_are_results(experiment):
     experiment.image("good", spots=(3, 2))
     experiment.config(models=("any", "any"), file_ext="nd2")
@@ -347,6 +462,30 @@ def test_broken_image_goes_before_a_model_that_does_not_load(experiment):
     result = experiment.script("cpu.sh")
     assert experiment.started == ["legacy"]
     assert result.returncode == 1
+
+
+def test_crashed_worker_goes_before_a_model_that_does_not_load(experiment):
+    """A killed process cannot report its failure; it is still no model error."""
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("modern", "crash"))
+    assert experiment.run("--workers", "2").returncode == 1
+
+
+@pytest.mark.parametrize("environment", ["legacy", "modern"])
+def test_missing_parquet_engine_is_no_model_error(experiment, environment):
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"))
+    result = experiment.run(environment=environment, KOOPA_TEST_NO_PARQUET="1")
+    assert result.returncode == 1
+    assert "pyarrow" in result.stdout + (experiment.output / "koopa.log").read_text()
+
+
+def test_folder_with_the_name_of_a_model_library_is_no_model_error():
+    """Somebody may keep koopa-luigi in a folder called torch."""
+    code = compile("raise ImportError('Unable to find a usable engine')", "/torch/spots.py", "exec")
+    with pytest.raises(ImportError) as raised:
+        exec(code, {"__name__": "src.spots"})
+    assert not is_model_load_error(raised.value)
 
 
 def test_only_a_missing_model_library_is_a_model_error():

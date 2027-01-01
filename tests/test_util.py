@@ -324,3 +324,12 @@ class TestSuppressStdout:
 
         captured = capsys.readouterr()
         assert "this should not appear" not in captured.out
+
+
+def test_size_of_an_nd_image_includes_its_channel_files(tmp_path):
+    """The .nd file itself stays the same when the same settings record another image."""
+    from src.util import _image_sizes
+
+    for name, size in {"a.nd": 1, "a_w1GFP.stk": 10, "a_w2RFP.tif": 100, "a2.nd": 1}.items():
+        (tmp_path / name).write_bytes(b"x" * size)
+    assert _image_sizes(str(tmp_path), "nd") == {"a": 111, "a2": 1}

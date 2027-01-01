@@ -36,8 +36,11 @@ The run names each skipped channel at the end. Its spots are missing in the summ
 they are not zero. The next run in the same output folder detects these channels again.
 With colocalization, the run also names the files without a result for a channel pair;
 their `coloc_particle_*` column is empty (0 means "no partner").
-Results that version 0.1.1 or older made with this option have no such mark: run the analysis
-again in a new output folder.
+
+**Colocalization:** each detected spot is one row, also when its channel is in several pairs. The
+columns of a pair that a channel is not part of are empty. In a time series, two tracks are
+partners when they are close in at least `min_frames` frames. If a track has several such
+partners, koopa keeps the one with the highest track number; each partner still points back.
 
 ### 3. Check Environment
 
@@ -62,9 +65,15 @@ Use standard koopa configuration files. The pipeline automatically detects:
 Cellpose models are read from `~/.cellpose`. Set `CELLPOSE_MODELS_PATH` to use another folder,
 for example a shared one.
 
-**One output folder per set of settings:** a run in a folder with results uses them again.
-If a setting changed since then, the run stops and lists it: set a new `output_path`.
-Moving the images, the models or the output folder is no change.
+**One output folder per analysis:** a run in a folder with results uses them again. The file
+`.koopa_results.json` in that folder says what they were made from: the settings, a checksum of
+each model and the file size of each image. If one of these changed, the run stops and lists it:
+set a new `output_path`. It also stops when that file is missing, as in results of version 0.1.1
+or older. Moving the images, the models or the output folder is no change.
+
+Not noticed: another image with the same name *and* the same file size, another image that only a
+`companion.ome` file points to, and other bead images in an `alignment_path` of the same name.
+Take a new output folder for these.
 
 ## Running on HPC
 
@@ -87,7 +96,9 @@ sh cpu.sh
 ```
 
 `cpu.sh` and `gpu.sh` start with the legacy environment. They try the modern environment
-only when nothing but a model does not load (exit code 3). Any other failure stops the job.
+only after exit code 3. `koopa-luigi` ends with 3 when a model that does not load stopped each
+failed task, and with 1 after any other failure, which stops the job. `run_legacy.sh` and
+`run_modern.sh` also end with 3 when their environment is not installed.
 
 ## Troubleshooting
 
