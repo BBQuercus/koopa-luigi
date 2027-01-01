@@ -34,8 +34,10 @@ koopa-luigi --config koopa.cfg --skip-incompatible --workers 4
 ```
 The run names each skipped channel at the end. Its spots are missing in the summary,
 they are not zero. The next run in the same output folder detects these channels again.
-Results that an older version made with this option have no such mark: delete the empty
-files in `detection_raw_c*` or use a new output folder.
+With colocalization, the run also names the files without a result for a channel pair;
+their `coloc_particle_*` column is empty (0 means "no partner").
+Results that version 0.1.1 or older made with this option have no such mark: run the analysis
+again in a new output folder.
 
 ### 3. Check Environment
 
@@ -56,6 +58,13 @@ Use standard koopa configuration files. The pipeline automatically detects:
 - Input file formats (ND2, CZI, TIFF, etc.)
 - Model compatibility with current environment
 - Required segmentation methods
+
+Cellpose models are read from `~/.cellpose`. Set `CELLPOSE_MODELS_PATH` to use another folder,
+for example a shared one.
+
+**One output folder per set of settings:** a run in a folder with results uses them again.
+If a setting changed since then, the run stops and lists it: set a new `output_path`.
+Moving the images, the models or the output folder is no change.
 
 ## Running on HPC
 
@@ -78,7 +87,7 @@ sh cpu.sh
 ```
 
 `cpu.sh` and `gpu.sh` start with the legacy environment. They try the modern environment
-only when a model does not load (exit code 3). Any other failure stops the job.
+only when nothing but a model does not load (exit code 3). Any other failure stops the job.
 
 ## Troubleshooting
 

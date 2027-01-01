@@ -31,7 +31,7 @@ def pipeline(tmp_path, monkeypatch, caplog):
     )
     config = {
         "input_path": str(tmp_path), "output_path": str(tmp_path),
-        "file_ext": "companion.ome",
+        "file_ext": "companion.ome", "coloc_enabled": False,
     }
     tracker = FileStatusTracker()
     monkeypatch.setattr(cli, "file_tracker", tracker)

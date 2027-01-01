@@ -185,6 +185,12 @@ def main() -> None:
             f"  Channel {channel} was SKIPPED in {count} file(s): its model does not load "
             "in this environment. Its spots are missing in the summary, not zero."
         )
+    pairs = config["coloc_channels"] if config["coloc_enabled"] else []
+    for pair, files in util.missing_colocalizations(config["output_path"], pairs).items():
+        logger.warning(
+            f"  Colocalization {pair} is MISSING in {len(files)} file(s): {', '.join(files)}. "
+            f"Their coloc_particle_{pair} is empty: unknown, not \"no partner\"."
+        )
     _log_output_summary(logger, config)
 
     if not pipeline_ok:
@@ -218,7 +224,7 @@ def main() -> None:
                 logger.error(f"  {p}")
         logger.error(result.summary_text)
         raise SystemExit(
-            util.EXIT_MODEL_NOT_LOADED if file_tracker.has_model_error() else 1
+            util.EXIT_MODEL_NOT_LOADED if file_tracker.only_models_failed() else 1
         )
     else:
         for line in BANNER_SUCCESS.strip().split("\n"):

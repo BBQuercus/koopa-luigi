@@ -28,12 +28,15 @@ class Experiment:
         (path / "in").mkdir()
         self.output.mkdir()
 
-    def image(self, name: str, spots: tuple[int, int]) -> None:
-        """Two channels, five planes, one cell; so many spots per channel, seen in all planes."""
+    def image(self, name: str, spots: tuple[int, int], first: tuple[int, int] = (0, 0)) -> None:
+        """Two channels, five planes, one cell; so many spots per channel, seen in all planes.
+
+        The spots sit on the same places in both channels, counted from place `first`.
+        """
         image = np.full((2, 5, 256, 256), 100, dtype=np.uint16)
         image[:, :, 60:200, 60:200] = 5_000
         for channel, count in enumerate(spots):
-            for n in range(count):
+            for n in range(first[channel], first[channel] + count):
                 image[channel, :, 80 + 20 * n, 100] = 65_000
         tifffile.imwrite(self.path / "in" / f"{name}.tif", image)
 
@@ -245,15 +248,108 @@ def test_skipped_channel_is_named_and_detected_later(experiment, mode):
     assert experiment.spots() == {("good", 0): 3 * planes, ("good", 1): 2 * planes}
 
 
-@pytest.mark.parametrize("mode", ["projection", "3d"])
-def test_colocalization_never_uses_a_skipped_channel(experiment, mode):
-    """Without its partner channel there is no result, instead of "nothing colocalizes"."""
-    experiment.image("good", spots=(3, 2))
+@pytest.mark.parametrize("mode", MODES)
+def test_colocalization_without_a_skipped_channel(experiment, mode):
+    """Image b lacks its partner channel: its pair is named and left empty, image a stays whole."""
+    experiment.image("a", spots=(3, 2))
     experiment.config(models=("any", "modern"), **MODES[mode], **COLOC)
-    assert experiment.run("--skip-incompatible").returncode == 1
-    assert not (experiment.output / "summary.csv").exists()
+    assert experiment.run(environment="modern").returncode == 0
+    experiment.image("b", spots=(3, 2))
+    (experiment.output / "summary.csv").unlink()
 
-    second = experiment.run(environment="modern")
-    assert second.returncode == 0, second.stdout
+    skipped = experiment.run("--skip-incompatible")
+    assert skipped.returncode == 0, skipped.stdout
+    assert "Colocalization 0-1 is MISSING in 1 file(s): b" in skipped.stdout
+    planes = 5 if mode == "timeseries" else 1
+    whole = {("a", 0): 3 * planes, ("a", 1): 2 * planes}
+    assert experiment.spots() == {**whole, ("b", 0): 3 * planes}
+    summary = pd.read_csv(experiment.output / "summary.csv").set_index("FileID")
+    assert (summary.loc["a", "coloc_particle_0-1"] > 0).sum() == 4 * planes  # two pairs
+    assert summary.loc["b", "coloc_particle_0-1"].isna().all()  # unknown, not "no partner"
+
+    later = experiment.run(environment="modern")
+    assert later.returncode == 0, later.stdout
+    assert "MISSING" not in later.stdout
+    assert experiment.spots() == {**whole, ("b", 0): 3 * planes, ("b", 1): 2 * planes}
+
+
+@pytest.mark.parametrize("mode", ["projection", "timeseries"])
+def test_colocalization_finds_the_known_pairs(experiment, mode):
+    """Spots count from 1 in each channel; the partner column holds that number, or 0."""
+    experiment.image("good", spots=(3, 2), first=(0, 1))
+    experiment.config(models=("any", "any"), **MODES[mode], **COLOC)
+    result = experiment.run()
+    assert result.returncode == 0, result.stdout
     summary = pd.read_csv(experiment.output / "summary.csv")
-    assert (summary["coloc_particle_0-1"] > 0).sum() == 4  # two pairs
+    columns = ["channel", "y", "particle_0-1", "coloc_particle_0-1"]
+    assert set(summary[columns].itertuples(index=False, name=None)) == {
+        (0, 80, 1, 0), (0, 100, 2, 1), (0, 120, 3, 2), (1, 100, 1, 2), (1, 120, 2, 3),
+    }
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_channel_without_spots_has_no_partners(experiment, mode):
+    """A model that ran and found nothing is a result: nothing colocalizes."""
+    experiment.image("good", spots=(3, 0))
+    experiment.config(models=("any", "any"), **MODES[mode], **COLOC)
+    result = experiment.run()
+    assert result.returncode == 0, result.stdout
+    assert "MISSING" not in result.stdout
+    summary = pd.read_csv(experiment.output / "summary.csv")
+    assert (summary["coloc_particle_0-1"] == 0).all()
+
+
+def test_changed_setting_needs_a_new_output_folder(experiment):
+    """Old results stay as they are, also if the changed config is the one in that folder."""
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"), do_timeseries=True)
+    assert experiment.run().returncode == 0
+    results = (experiment.output / "summary.csv").read_text()
+
+    experiment.config(models=("any", "any"), do_timeseries=True, frame_start=2)
+    for config in (experiment.path / "koopa.cfg", experiment.output / "koopa.cfg"):
+        if config.parent == experiment.output:
+            shutil.copy(experiment.path / "koopa.cfg", config)
+        changed = experiment.run("--config", config)
+        assert changed.returncode == 1
+        assert "frame_start: 0 -> 2" in changed.stderr
+        assert "new output folder" in changed.stderr
+    assert (experiment.output / "summary.csv").read_text() == results
+
+
+def test_moved_files_are_no_changed_setting(experiment):
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 0
+    moved = experiment.path / "moved"
+    moved.mkdir()
+    for path in ("in", "out", "model0.h5", "model1.h5"):
+        shutil.move(experiment.path / path, moved / path)
+    config = experiment.path / "koopa.cfg"
+    config.write_text(config.read_text().replace(f"{experiment.path}/", f"{moved}/"))
+    result = experiment.run("--workers", "2")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_setting_can_be_corrected_before_there_are_results(experiment):
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"), file_ext="nd2")
+    assert experiment.run().returncode == 1
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 0
+
+
+def test_broken_image_goes_before_a_model_that_does_not_load(experiment):
+    """The second environment cannot repair the image, so it does not start."""
+    experiment.image("good", spots=(3, 2))
+    (experiment.path / "in" / "broken.tif").write_bytes(b"no image")
+    experiment.config(models=("modern", "modern"))
+    result = experiment.script("cpu.sh")
+    assert experiment.started == ["legacy"]
+    assert result.returncode == 1
+
+
+def test_only_a_missing_model_library_is_a_model_error():
+    assert is_model_load_error(ImportError("No module", name="cellpose.models"))
+    assert not is_model_load_error(ImportError("Unable to find a parquet engine"))
+    assert not is_model_load_error(ImportError("No module", name="nd2reader"))

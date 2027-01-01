@@ -66,6 +66,10 @@ LOGGER_NAME = "koopa"
 EXIT_MODEL_NOT_LOADED = 3
 
 
+# A missing or broken one of these may work in the other environment.
+MODEL_LIBRARIES = {"cellpose", "deepblink", "keras", "segmentation_models", "tensorflow", "torch"}
+
+
 class ModelLoadError(RuntimeError):
     """A detection model does not load in the current environment."""
 
@@ -82,11 +86,14 @@ def is_model_load_error(error: BaseException) -> bool:
     Messages differ between Keras versions and deepblink hides them, so the
     place where the error comes from decides.
     """
-    if isinstance(error, (ModelLoadError, ImportError)):
+    if isinstance(error, ModelLoadError):
         return True
-    return any(
-        frame.name == "load_model" for frame in traceback.extract_tb(error.__traceback__)
-    )
+    frames = traceback.extract_tb(error.__traceback__)
+    if isinstance(error, ImportError):
+        modules = {(error.name or "").split(".")[0]}
+        modules.update(part for frame in frames for part in Path(frame.filename).parts)
+        return not MODEL_LIBRARIES.isdisjoint(modules)
+    return any(frame.name == "load_model" for frame in frames)
 
 
 def mark_skipped(detection_path: str) -> None:
@@ -97,6 +104,13 @@ def mark_skipped(detection_path: str) -> None:
     os.makedirs(os.path.dirname(detection_path), exist_ok=True)
     with open(f"{detection_path}.skipped", "w"):
         pass
+
+
+def is_skipped(output_path: str, channel: int, file_id: str) -> bool:
+    """Check if the detection of this channel was skipped with --skip-incompatible."""
+    return os.path.exists(
+        os.path.join(output_path, f"detection_raw_c{channel}", f"{file_id}.parq.skipped")
+    )
 
 
 def _skipped_detections(output_path: str) -> list[tuple[str, str]]:
@@ -113,6 +127,20 @@ def _skipped_detections(output_path: str) -> list[tuple[str, str]]:
 def skipped_channels(output_path: str) -> dict[str, int]:
     """Number of files per channel that were skipped with --skip-incompatible."""
     return dict(Counter(channel for channel, _ in _skipped_detections(output_path)))
+
+
+def missing_colocalizations(
+    output_path: str, pairs: list[tuple[int, int]]
+) -> dict[str, list[str]]:
+    """FileIDs per channel pair that have no colocalization, because a channel was skipped."""
+    skipped = _skipped_detections(output_path)
+    missing = {
+        f"{reference}-{transform}": sorted(
+            {file_id for channel, file_id in skipped if channel in (str(reference), str(transform))}
+        )
+        for reference, transform in pairs
+    }
+    return {pair: files for pair, files in missing.items() if files}
 
 
 def forget_skipped_channels(output_path: str) -> None:
@@ -214,7 +242,7 @@ class FileStatusTracker:
             return None
 
     def _update_status(
-        self, file_id: str, status: str, error: str = None, model_error: str = None
+        self, file_id: str, status: str, error: str = None, cause: str = None
     ):
         """Update status for a single file (thread-safe with file locking)."""
         import json
@@ -230,8 +258,8 @@ class FileStatusTracker:
                     data = json.load(f)
                 except json.JSONDecodeError:
                     data = {"files": {}, "errors": {}}
-                if model_error:
-                    data.setdefault("model_errors", []).append(model_error)
+                if cause:
+                    data.setdefault("causes", []).append(cause)
                 else:
                     data["files"][file_id] = status
                 if error:
@@ -269,13 +297,13 @@ class FileStatusTracker:
         """Mark file as failed with optional error message."""
         self._update_status(file_id, "failed", error)
 
-    def mark_model_error(self, error: str):
-        """Note that a model does not load in this environment."""
-        self._update_status("", "", None, model_error=error)
+    def mark_task_failure(self, is_model_error: bool):
+        """Note why a task failed: a model that does not load here, or anything else."""
+        self._update_status("", "", cause="model" if is_model_error else "other")
 
-    def has_model_error(self) -> bool:
-        """Check if this run failed on a model that another environment may load."""
-        return bool(self._read_status().get("model_errors"))
+    def only_models_failed(self) -> bool:
+        """Check if another environment may finish this run: no task failed for another reason."""
+        return set(self._read_status().get("causes", [])) == {"model"}
 
     def get_status(self, file_id: str) -> str:
         """Get status of a file."""
@@ -582,14 +610,54 @@ def _load_configuration(path: str | os.PathLike):
     return cfg
 
 
+def _without_folder(value: Any) -> Any:
+    """Keep only the file name of paths: a moved model is still the same model."""
+    if isinstance(value, (list, tuple)):
+        return [_without_folder(item) for item in value]
+    return os.path.basename(value.rstrip("/")) if isinstance(value, str) else value
+
+
+def _check_same_settings(config: dict[str, Any], saved_configs: list[Path]) -> None:
+    """Stop if the output folder has results that were made with other settings.
+
+    Luigi keeps every finished file, so a new setting would reach only a part of the results.
+    """
+    output = Path(config["output_path"])
+    has_results = (output / "preprocessed").exists() or (output / "alignment.npy").exists()
+    saved = next((path for path in saved_configs if path.exists()), None)
+    if not has_results or saved is None:
+        return
+    before = koopa.config.flatten_config(koopa.io.load_config(saved))
+    changed = [
+        f"  {key}: {before.get(key)} -> {value}"
+        for key, value in config.items()
+        if key not in ("input_path", "output_path")
+        and _without_folder(before.get(key)) != _without_folder(value)
+    ]
+    if changed:
+        raise SystemExit(
+            f"The results in {output} were made with other settings:\n"
+            + "\n".join(changed)
+            + "\nSet output_path to a new output folder, or use the earlier settings again."
+        )
+
+
 def set_configuration(path: str | os.PathLike) -> None:
+    """Load the config for all tasks and save it in the output folder.
+
+    Stops when that folder has results of other settings.
+    """
     cfg = _load_configuration(path)
     config = koopa.config.flatten_config(cfg)
 
-    # Save config
+    # People also edit and reuse the koopa.cfg in the output folder, so a second
+    # copy holds the settings of the results.
+    output = Path(config["output_path"])
+    saved_configs = [output / ".koopa_results.cfg", output / "koopa.cfg"]
+    _check_same_settings(config, saved_configs)
     cfg = koopa.config.add_versioning(cfg)
-    fname_config = os.path.join(config["output_path"], "koopa.cfg")
-    koopa.io.save_config(fname_config, cfg)
+    for saved in saved_configs:
+        koopa.io.save_config(saved, cfg)
 
     # Set luigi config
     luigi_config = luigi.configuration.get_config()
@@ -604,12 +672,10 @@ def set_configuration(path: str | os.PathLike) -> None:
     # Store config path in environment variable so worker processes can reload it
     os.environ["KOOPA_CONFIG_PATH"] = str(path)
 
-    # Cellpose model path: env var > FMI shared path > user home
-    fmi_cellpose = "/tungstenfs/scratch/gchao/.cellpose"
-    cellpose_path = os.environ.get("CELLPOSE_MODELS_PATH")
-    if not cellpose_path:
-        cellpose_path = fmi_cellpose if os.path.isdir(fmi_cellpose) else os.path.expanduser("~/.cellpose")
-    os.environ["CELLPOSE_LOCAL_MODELS_PATH"] = cellpose_path
+    # A shared folder with Cellpose models is set with CELLPOSE_MODELS_PATH
+    os.environ["CELLPOSE_LOCAL_MODELS_PATH"] = (
+        os.environ.get("CELLPOSE_MODELS_PATH") or os.path.expanduser("~/.cellpose")
+    )
 
 
 def get_configuration() -> dict[str, Any]:
@@ -648,17 +714,16 @@ def get_configuration() -> dict[str, Any]:
     return config
 
 
-class ModelErrorReport(luigi.Task):
-    """Base of all tasks: reports models that do not load to the main process."""
+class FailureReport(luigi.Task):
+    """Base of all tasks: reports the cause of a failure to the main process."""
 
     def on_failure(self, exception):
-        """Tell the main process when a model of another environment caused the failure."""
-        if is_model_load_error(exception):
-            file_tracker.mark_model_error(str(exception))
+        """Tell the main process whether a model of another environment caused the failure."""
+        file_tracker.mark_task_failure(is_model_load_error(exception))
         return super().on_failure(exception)
 
 
-class LuigiFileTask(ModelErrorReport):
+class LuigiFileTask(FailureReport):
     FileID = luigi.Parameter()
     gpu = luigi.BoolParameter(default=False, significant=False)
     skip_incompatible = luigi.BoolParameter(default=False, significant=False)
@@ -786,7 +851,7 @@ def format_environment_info(info: dict[str, Any] | None = None) -> str:
     return "\n".join(lines)
 
 
-class LuigiTask(ModelErrorReport):
+class LuigiTask(FailureReport):
     skip_incompatible = luigi.BoolParameter(default=False, significant=False)
 
     def __init__(self, *args, **kwargs):
