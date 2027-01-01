@@ -615,11 +615,9 @@ def _load_configuration(path: str | os.PathLike):
 # Describes what the results in an output folder were made from.
 RESULTS_RECORD = ".koopa_results.json"
 
-# Whatever a run leaves behind for later runs to use again.
-RESULT_PATTERNS = (
-    "alignment.npy", "preprocessed", "segmentation_*", "detection_*", "colocalization_*",
-    "summary*.csv", ".gpu_complete",
-)
+# Whatever a run leaves behind for later runs to use again. The folders hold one file per image.
+RESULT_FOLDERS = ("preprocessed", "segmentation_*", "detection_*", "colocalization_*")
+RESULT_FILES = ("alignment.npy", "summary.csv", "summary_cells.csv", ".gpu_complete")
 
 
 def _without_folder(value: Any) -> Any:
@@ -629,13 +627,47 @@ def _without_folder(value: Any) -> Any:
     return os.path.basename(value.rstrip("/")) if isinstance(value, str) else value
 
 
+def _checksum(path: str | os.PathLike) -> str:
+    """SHA-256 of a file, read in pieces: Cellpose weights have more than 1 GB."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        while piece := file.read(2**20):
+            digest.update(piece)
+    return digest.hexdigest()
+
+
 def _checksums(models: str | list[str | None]) -> list[str | None]:
-    """SHA-256 of each model file; None for names that are no file."""
+    """Checksum of each model file; None for names that are no file."""
     return [
-        hashlib.sha256(Path(model).read_bytes()).hexdigest()
-        if model and os.path.isfile(model) else None
+        _checksum(model) if model and os.path.isfile(model) else None
         for model in ([models] if isinstance(models, str) else models or [])
     ]
+
+
+def _cellpose_weights(config: dict[str, Any]) -> dict[str, str]:
+    """Checksums of the weights that Cellpose takes by itself when the config names no model.
+
+    Which of the two files it takes depends on its version.
+    """
+    uses_own_weights = config["brains_enabled"] or (
+        not config["cellpose_models"]
+        and (config["selection"] == "cyto" or config["method_nuclei"] == "cellpose")
+    )
+    if not uses_own_weights:
+        return {}
+    folder = Path(os.environ["CELLPOSE_LOCAL_MODELS_PATH"])
+    return {
+        name: _checksum(folder / name)
+        for name in ("cpsam", "cpsam_v2") if (folder / name).is_file()
+    }
+
+
+def add_downloaded_weights(config: dict[str, Any]) -> None:
+    """Complete the record after a run: Cellpose downloads missing weights while it runs."""
+    record = Path(config["output_path"]) / RESULTS_RECORD
+    run = json.loads(record.read_text())
+    run["cellpose"] = _cellpose_weights(config) | run["cellpose"]
+    record.write_text(json.dumps(run, indent=2))
 
 
 def _image_sizes(folder: str, file_ext: str) -> dict[str, int]:
@@ -651,7 +683,10 @@ def _image_sizes(folder: str, file_ext: str) -> dict[str, int]:
 
 
 def _describe_run(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Settings, models and images of this run, in the form they have in the saved record."""
+    """Settings, models and images of this run, in the form they have in the saved record.
+
+    "image_names" are the images of this run, "images" the sizes of all that ever were there.
+    """
     options = [key for section in koopa.config.CONFIGS.values() for key in section]
     record = {
         "settings": {
@@ -663,9 +698,19 @@ def _describe_run(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
             for key in ("alignment_model", "detect_models", "cellpose_models", "sego_models")
             if key != "alignment_model" or config["alignment_enabled"]
         },
+        "cellpose": _cellpose_weights(config),
         "images": _image_sizes(config["input_path"], config["file_ext"]),
     }
+    record["image_names"] = sorted(record["images"])
     return json.loads(json.dumps(record, default=str))
+
+
+def _has_results(output: Path, name: str) -> bool:
+    """Check if a step has finished for this image."""
+    return any(
+        any(output.glob(f"{folder}/{glob.escape(name)}{extension}"))
+        for folder in RESULT_FOLDERS for extension in (".tif", ".parq")
+    )
 
 
 def _check_same_results(output: Path, run: dict[str, dict[str, Any]]) -> None:
@@ -673,7 +718,7 @@ def _check_same_results(output: Path, run: dict[str, dict[str, Any]]) -> None:
 
     Luigi keeps every finished file, so a change would reach only a part of the results.
     """
-    if not any(any(output.glob(pattern)) for pattern in RESULT_PATTERNS):
+    if not any(any(output.glob(pattern)) for pattern in RESULT_FOLDERS + RESULT_FILES):
         return
     record = output / RESULTS_RECORD
     if not record.exists():
@@ -691,13 +736,22 @@ def _check_same_results(output: Path, run: dict[str, dict[str, Any]]) -> None:
         f"  {key}: same name, but not the same model file"
         for key, checksums in run["models"].items() if before["models"].get(key) != checksums
     ]
-    # An image without results, for example a broken one, may be exported again
+    changed += [
+        f"  Cellpose weights {name}: not the same file"
+        for name, checksum in run["cellpose"].items()
+        if before["cellpose"].get(name, checksum) != checksum
+    ]
+    # Without a summary, images may come and go, and a broken one may be exported again
     summary = (output / "summary.csv").exists()
+    if summary:
+        names_before, names = set(before["image_names"]), set(run["image_names"])
+        changed += [f"  image {name}: removed" for name in sorted(names_before - names)]
+        changed += [f"  image {name}: added" for name in sorted(names - names_before)]
     changed += [
         f"  image {name}: same name, but not the same file size"
         for name, size in run["images"].items()
         if before["images"].get(name, size) != size
-        and (summary or any(output.glob(f"*/{glob.escape(name)}.*")))
+        and (summary or _has_results(output, name))
     ]
     if changed:
         raise SystemExit(
@@ -705,8 +759,9 @@ def _check_same_results(output: Path, run: dict[str, dict[str, Any]]) -> None:
             + "\n".join(changed)
             + "\nSet output_path to a new output folder, or undo these changes."
         )
-    # Images that are away now may come back
-    run["images"] = before["images"] | run["images"]
+    # Images and weights that are away now may come back
+    for files in ("images", "cellpose"):
+        run[files] = before[files] | run[files]
 
 
 def set_configuration(path: str | os.PathLike) -> None:
@@ -716,6 +771,11 @@ def set_configuration(path: str | os.PathLike) -> None:
     """
     cfg = _load_configuration(path)
     config = koopa.config.flatten_config(cfg)
+
+    # A shared folder with Cellpose models is set with CELLPOSE_MODELS_PATH
+    os.environ["CELLPOSE_LOCAL_MODELS_PATH"] = (
+        os.environ.get("CELLPOSE_MODELS_PATH") or os.path.expanduser("~/.cellpose")
+    )
 
     output = Path(config["output_path"])
     run = _describe_run(config)
@@ -735,11 +795,6 @@ def set_configuration(path: str | os.PathLike) -> None:
 
     # Store config path in environment variable so worker processes can reload it
     os.environ["KOOPA_CONFIG_PATH"] = str(path)
-
-    # A shared folder with Cellpose models is set with CELLPOSE_MODELS_PATH
-    os.environ["CELLPOSE_LOCAL_MODELS_PATH"] = (
-        os.environ.get("CELLPOSE_MODELS_PATH") or os.path.expanduser("~/.cellpose")
-    )
 
 
 def get_configuration() -> dict[str, Any]:

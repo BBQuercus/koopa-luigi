@@ -40,7 +40,8 @@ their `coloc_particle_*` column is empty (0 means "no partner").
 **Colocalization:** each detected spot is one row, also when its channel is in several pairs. The
 columns of a pair that a channel is not part of are empty. In a time series, two tracks are
 partners when they are close in at least `min_frames` frames. If a track has several such
-partners, koopa keeps the one with the highest track number; each partner still points back.
+partners, koopa keeps the one with the highest track number. This holds for both channels, so
+two tracks do not always name each other.
 
 ### 3. Check Environment
 
@@ -67,13 +68,19 @@ for example a shared one.
 
 **One output folder per analysis:** a run in a folder with results uses them again. The file
 `.koopa_results.json` in that folder says what they were made from: the settings, a checksum of
-each model and the file size of each image. If one of these changed, the run stops and lists it:
-set a new `output_path`. It also stops when that file is missing, as in results of version 0.1.1
-or older. Moving the images, the models or the output folder is no change.
+each model file (also of the weights that Cellpose loads by itself), and the name and file size of
+each image. If one of these changed, the run stops and lists it: set a new `output_path`. It also
+stops when that file is missing, as in results of version 0.1.1 or older. Moving the images, the
+models or the output folder is no change. Until there is a `summary.csv`, you can add or remove
+images, and export a broken image again.
 
-Not noticed: another image with the same name *and* the same file size, another image that only a
-`companion.ome` file points to, and other bead images in an `alignment_path` of the same name.
-Take a new output folder for these.
+Not noticed, so take a new output folder for these:
+- another image with the same name *and* the same file size
+- another image that only a `companion.ome` file points to
+- other bead images in an `alignment_path` of the same name
+- other Cellpose weights, if the first run downloaded the earlier ones and was killed
+- the model behind an entry in `cellpose_models` that is a name and not a file
+- a new version of koopa, Cellpose or another library
 
 ## Running on HPC
 

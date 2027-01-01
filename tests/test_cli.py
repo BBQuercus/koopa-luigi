@@ -41,6 +41,7 @@ def pipeline(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(luigi.configuration, "get_config", lambda: luigi_config)
     monkeypatch.setattr(cli.cli_args, "_parse_args", lambda: args)
     monkeypatch.setattr(cli.util, "set_configuration", lambda path: None)
+    monkeypatch.setattr(cli.util, "add_downloaded_weights", lambda config: None)
     monkeypatch.setattr(cli.util, "get_configuration", lambda: config)
     monkeypatch.setattr(cli.util, "set_logging", lambda **kwargs: None)
     monkeypatch.setattr(cli.util, "get_environment_info", lambda: {

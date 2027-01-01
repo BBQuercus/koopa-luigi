@@ -2,7 +2,8 @@
 
 A model file names the environment that can load it: "any" or "modern" (KOOPA_TEST_ENV=modern).
 "modern, reworded" fails like deepblink does, without a word about Keras; "crash" ends the process.
-KOOPA_TEST_NO_PARQUET=1 takes the Parquet engines away.
+KOOPA_TEST_NO_PARQUET=1 takes the Parquet engines away. KOOPA_TEST_CELLPOSE=1 replaces Cellpose by
+Otsu, which also saves weights if there are none, like the download of Cellpose.
 Loaded models find the bright pixels. Segmentation, tracking and merging are the real ones.
 """
 
@@ -38,6 +39,17 @@ def detect_image(image, index_channel, model, _refinement_radius):
 
 if os.environ.get("KOOPA_TEST_NO_PARQUET"):
     sys.modules["pyarrow"] = sys.modules["fastparquet"] = None
+if os.environ.get("KOOPA_TEST_CELLPOSE"):
+    import koopa.segment_cells
+
+    def segment_cellpose(image, **_options):
+        weights = os.path.join(os.environ["CELLPOSE_LOCAL_MODELS_PATH"], "cpsam")
+        if not os.path.exists(weights):
+            with open(weights, "w") as file:
+                file.write("downloaded")
+        return koopa.segment_cells.segment_otsu(image, 3, 100, 50)
+
+    koopa.segment_cells.segment_cellpose = segment_cellpose
 deepblink.io.load_model = load_model
 koopa.detect.detect_image = detect_image
 

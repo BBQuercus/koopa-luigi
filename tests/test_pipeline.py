@@ -433,9 +433,64 @@ def test_other_image_or_model_of_the_same_name_needs_a_new_output_folder(experim
     assert experiment.spots() == {("good", 0): 3, ("good", 1): 2}
 
 
+@pytest.mark.parametrize("change", ["removed", "added"])
+def test_finished_summary_belongs_to_its_list_of_images(experiment, change):
+    for name in ("a", "b"):
+        experiment.image(name, spots=(3, 2))
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 0
+    if change == "removed":
+        (experiment.path / "in" / "b.tif").unlink()
+    else:
+        experiment.image("c", spots=(3, 2))
+    result = experiment.run()
+    assert result.returncode == 1
+    assert f"image {'b' if change == 'removed' else 'c'}: {change}" in result.stderr
+    assert "new output folder" in result.stderr
+
+
+def test_broken_image_can_be_taken_out(experiment):
+    """Without a summary nothing holds the spots of that image."""
+    experiment.image("good", spots=(3, 2))
+    broken = experiment.path / "in" / "broken.tif"
+    broken.write_bytes(b"no image")
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 1
+    broken.unlink()
+    result = experiment.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert experiment.spots() == {("good", 0): 3, ("good", 1): 2}
+
+
+def test_other_cellpose_weights_need_a_new_output_folder(experiment):
+    """The config names no model then: Cellpose takes its own file, or downloads it."""
+    experiment.image("good", spots=(3, 2))
+    experiment.config(models=("any", "any"), method_nuclei="cellpose")
+    caches = [experiment.path / "cache", experiment.path / "other_cache"]
+    for cache in caches:
+        cache.mkdir()
+    (caches[1] / "cpsam").write_text("other weights")
+    results = [
+        experiment.run(KOOPA_TEST_CELLPOSE="1", CELLPOSE_MODELS_PATH=str(cache))
+        for cache in (caches[0], caches[0], caches[1])
+    ]
+    assert [result.returncode for result in results] == [0, 0, 1], results[0].stdout
+    assert "cpsam" in results[2].stderr
+
+
+def test_summary_without_spots_keeps_its_headers(experiment):
+    experiment.image("empty", spots=(0, 0))
+    experiment.config(models=("any", "any"))
+    assert experiment.run().returncode == 1
+    for name in ("summary.csv", "summary_cells.csv"):
+        summary = pd.read_csv(experiment.output / name)
+        assert len(summary) == 0
+        assert {"FileID", "cell_id"} <= set(summary)
+
+
 def test_broken_image_can_be_exported_again(experiment):
     """It has no results yet, so the finished images stay and the run goes on."""
-    experiment.image("good", spots=(3, 2))
+    experiment.image("again.1", spots=(3, 2))
     broken = experiment.path / "in" / "again.tif"
     broken.write_bytes(b"no image")
     experiment.config(models=("any", "any"))

@@ -153,6 +153,8 @@ def main() -> None:
         logger.exception("Luigi pipeline execution failed")
         _handle_pipeline_error(logger, e, config)
         raise SystemExit(1)
+    finally:
+        util.add_downloaded_weights(config)
 
     build_ok = result.status in (
         LuigiStatusCode.SUCCESS,
